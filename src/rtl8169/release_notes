@@ -1,0 +1,7 @@
+openpci-rtl8169.device release notes
+
+0.1 (26.11.2026)
+
+  First test version: a SANA-II driver for RTL8169 family PCI Gigabit
+  Ethernet cards on openpci.library, with descriptor rings in DMA memory
+  from openpci, an installer, the client test program and s2stat.

@@ -1,0 +1,133 @@
+; Installer script for openpci-rtl8169.device
+;
+; Copyright (c) 2026 Steen Lund
+; SPDX-License-Identifier: MIT (see LICENSE.txt)
+
+(complete 0)
+
+(set #driver "openpci-rtl8169.device")
+(set #source (tackon "Devs/Networks" #driver))
+(set #destpath "DEVS:Networks")
+
+(set #msg_welcome "This installs openpci-rtl8169.device, the SANA-II driver for RTL8169 PCI Gigabit Ethernet cards.")
+(set #msg_noopenpci "openpci.library was not found in LIBS:. The driver needs it: install the openpci package (Aminet driver/other/openpci68k.lha) first.")
+(set #msg_nolspci "The lspci command of the openpci package could not be run, so the installer cannot check for an RTL8169 card. The driver will be installed anyway.")
+(set #msg_nocard "lspci found no RTL8169 card. Install the driver anyway?")
+(set #msg_nocardhelp "lspci of the openpci package lists the cards on the PCI bus. None of them is a card the driver supports. Answer 'Yes' to install the driver regardless, for example to set it up before fitting the card.")
+(set #msg_choice "What do you want to do?")
+(set #msg_choicehelp "Install copies the driver to DEVS:Networks/, replacing an older version. Remove deletes it from there.")
+(set #msg_destdir "Where should the driver be copied to?")
+(set #msg_desthelp "TCP/IP stacks look for SANA-II drivers in DEVS:Networks/. Choose another directory only if your setup expects it there.")
+(set #msg_copy "Copying the driver.")
+(set #msg_same " of the driver is already installed. Install it again?")
+(set #msg_samehelp "The installed driver has the same version as the one on this disk. Answer 'Yes' to replace it anyway, for example with a rebuilt driver.")
+(set #msg_deldir "Which directory is the driver installed in?")
+(set #msg_delhelp "Normally DEVS:Networks/.")
+(set #msg_sure "Remove openpci-rtl8169.device?")
+(set #msg_surehelp "Answer 'Yes' to delete the driver. Your TCP/IP stack's interface settings are left alone.")
+(set #msg_notfound "The driver is not installed in that directory.")
+
+(welcome #msg_welcome)
+
+; Look for a supported card in the device list of lspci, which prints vendor and device
+; IDs like "10ec:8169" with NUMERIC. Search returns 0 when it finds the text. If lspci
+; printed no device at all, it is missing or failed and the card cannot be checked.
+(set #lspci "T:openpci-rtl8169.lspci")
+(run (cat "lspci NUMERIC >" #lspci) (safe))
+(set #listed (= 0 (run (cat "Search >NIL: " #lspci " \"(rev \" QUIET") (safe))))
+(set #card 0)
+(if (= 0 (run (cat "Search >NIL: " #lspci " 10ec:8169 QUIET") (safe))) (set #card 1))
+(if (= 0 (run (cat "Search >NIL: " #lspci " 10ec:8167 QUIET") (safe))) (set #card 1))
+(if (= 0 (run (cat "Search >NIL: " #lspci " 1186:4300 QUIET") (safe))) (set #card 1))
+(if (= 0 (run (cat "Search >NIL: " #lspci " 1186:4302 QUIET") (safe))) (set #card 1))
+(if (= 0 (run (cat "Search >NIL: " #lspci " 1737:1032 QUIET") (safe))) (set #card 1))
+(if (= 0 (run (cat "Search >NIL: " #lspci " 16ec:0116 QUIET") (safe))) (set #card 1))
+(delete #lspci (safe))
+(complete 20)
+
+(set #operation
+    (askchoice
+        (prompt #msg_choice)
+        (help #msg_choicehelp)
+        (choices "Install" "Remove")
+    )
+)
+
+(if (= #operation 0)
+    (
+        (if (not (exists "LIBS:openpci.library"))
+            (abort #msg_noopenpci)
+        )
+        (if (not #listed)
+            (message #msg_nolspci)
+            (if (not #card)
+                (if (not (askbool (prompt #msg_nocard) (help #msg_nocardhelp) (default 0)))
+                    (exit (quiet))
+                )
+            )
+        )
+        (if (= @user-level 2)
+            (set #destpath
+                (askdir
+                    (prompt #msg_destdir)
+                    (help #msg_desthelp)
+                    (default #destpath)
+                    (newpath)
+                )
+            )
+        )
+        (complete 50)
+
+        ; copylib only replaces an installed driver with a higher version, so reinstalling
+        ; the same version (a rebuilt driver) would silently do nothing: ask instead.
+        (set #installed (tackon #destpath #driver))
+        (set #newver (getversion #source))
+        (if (and (exists #installed) (= #newver (getversion #installed)))
+            (if (askbool
+                    (prompt (cat "Version " (/ #newver 65536) "." (BITAND #newver 65535) #msg_same))
+                    (help #msg_samehelp)
+                    (default 1))
+                (copyfiles
+                    (prompt #msg_copy)
+                    (help #msg_copy)
+                    (source #source)
+                    (dest #destpath)
+                )
+            )
+            (copylib
+                (prompt #msg_copy)
+                (help #msg_copy)
+                (confirm)
+                (source #source)
+                (dest #destpath)
+            )
+        )
+        (complete 100)
+        (set @default-dest #destpath)
+    )
+    (
+        (if (= @user-level 2)
+            (set #destpath
+                (askdir
+                    (prompt #msg_deldir)
+                    (help #msg_delhelp)
+                    (default #destpath)
+                )
+            )
+        )
+        (set #installed (tackon #destpath #driver))
+        (if (not (exists #installed))
+            (abort #msg_notfound)
+        )
+        (complete 50)
+        (if (askbool (prompt #msg_sure) (help #msg_surehelp) (default 0))
+            (
+                (delete #installed (prompt "") (help "") (infos))
+                (complete 100)
+                (exit (cat #driver " has been removed from " #destpath ".") (quiet))
+            )
+        )
+    )
+)
+
+(exit)

@@ -1,0 +1,45 @@
+Short:        SANA-II driver for RTL8169 PCI Ethernet
+Author:       Steen Lund
+Uploader:     steen@munk-lund.dk (Steen Lund)
+Type:         driver/net
+Version:      0.1
+Architecture: m68k-amigaos >= 2.0.4
+Requires:     driver/other/openpci68k.lha
+Kurz:         Treiber fuer RTL8169-PCI-Netzwerkkarten
+
+openpci-rtl8169.device
+======================
+
+SANA-II network driver for RTL8169 family PCI Gigabit Ethernet cards on
+classic AmigaOS (m68k), using openpci.library.
+
+This is an early test version.
+
+Double-click Install to install the driver; openpci-rtl8169.guide
+documents the driver, client and s2stat.
+
+Requirements
+
+  AmigaOS 2.04 or later, openpci.library version 5 or later from the
+  openpci package (Aminet driver/other/openpci68k.lha) and a SANA-II
+  TCP/IP stack such as Roadshow. The card moves frames by DMA: on PCI
+  bridges that cannot reach Amiga memory, openpci needs DMA memory on
+  the PCI bus, for example from a graphics card through P96 3.5.
+
+Copyright and license
+
+  Copyright (c) 2025-2026 Steen Lund
+  MIT license, see LICENSE.txt.
+
+  The 32-bit division routines linked into the driver are from libnix
+  and are in the public domain.
+
+  This software comes with ABSOLUTELY NO WARRANTY, to the extent permitted
+  by applicable law.
+
+Source code
+
+  The complete source code, including the scripts used to build these
+  files, is available at:
+
+    https://github.com/steen-lund/openpci-rtl8169

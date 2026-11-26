@@ -1,0 +1,241 @@
+@database openpci-rtl8169.guide
+@$VER: openpci-rtl8169.guide 0.1 (26.11.2026)
+@author "Steen Lund"
+@(c) "2026 Steen Lund"
+
+@node Main "openpci-rtl8169.device"
+
+                         openpci-rtl8169.device
+
+  A SANA-II network driver for RTL8169 PCI Gigabit Ethernet cards on
+  classic AmigaOS, using openpci.library. It works with Roadshow and
+  other SANA-II TCP/IP stacks.
+
+  This is an early test version.
+
+     @{" Installation    " link Install}  requirements and how to install
+     @{" The driver      " link Driver}  cards, units and settings
+     @{" client          " link Client}  end-to-end network test and benchmark
+     @{" s2stat          " link S2stat}  the driver's diagnostic counters
+     @{" License         " link License}  copyright, license and source code
+
+@endnode
+
+@node Install "Installation"
+
+  Installation
+
+  The driver needs openpci.library version 5 or later from the openpci
+  package (Aminet driver/other/openpci68k.lha), which supports several
+  PCI bridges.
+
+  The RTL8169 moves frames by DMA. Bridges that cannot give the card
+  access to Amiga memory need DMA memory on the PCI bus, which openpci
+  takes from a graphics card through P96 3.5 or later (tooltype
+  GRANTDIRECTACCESS=Yes). openpci decides this; the driver just asks it
+  for memory. The openpci documentation has the details.
+
+  Double-click the Install icon to run the installer. It checks for the
+  card with the lspci command of the openpci package and copies the
+  driver to DEVS:Networks/. It can also remove the driver again.
+
+  To install by hand, copy Devs/Networks/openpci-rtl8169.device to
+  DEVS:Networks/.
+
+  Then set up an interface for it in your TCP/IP stack. The device name is
+  openpci-rtl8169.device and the first card is unit 0. For Roadshow, the
+  interface file in DEVS:NetInterfaces/ names them like this:
+
+      device=openpci-rtl8169.device
+      unit=0
+
+  The tools client and s2stat are in the C drawer of the distribution.
+  They are not needed for normal use.
+
+@endnode
+
+@node Driver "The driver"
+
+  The driver
+
+  Cards
+
+  The driver supports the RTL8169 family on PCI: RTL8169, RTL8169S,
+  RTL8169SB, RTL8169SC and the RTL8110 variants, also under these IDs:
+
+      10ec:8169   Realtek RTL8169/8110
+      10ec:8167   Realtek RTL8169SC/8110SC
+      1186:4300   D-Link DGE-528T
+      1186:4302   D-Link DGE-530T rev C
+      1737:1032   Linksys EG1032 v3
+      16ec:0116   U.S. Robotics USR997902
+
+  "lspci NUMERIC" shows the IDs of the cards in the machine. PCI Express
+  cards (RTL8111/8168) are not supported.
+
+  Units
+
+  Each card is one unit, numbered from 0 in the order openpci finds the
+  cards. Up to 4 cards are supported. A TCP/IP stack that opens a unit
+  exclusively, as Roadshow does, has it to itself; @{"s2stat" link S2stat}
+  can still look at it.
+
+  Running openpci-rtl8169.device from a Shell does nothing.
+
+  Task priority
+
+  Each unit has a task that does all the packet work. It runs at
+  priority 6 by default, above normal programs. The environment variable
+  openpci-rtl8169.pri overrides it, from -20 to 60. SAVE keeps the
+  setting after a reboot:
+
+      SetEnv SAVE openpci-rtl8169.pri 10
+
+  It is read when a unit starts, so restart the network afterwards (for
+  Roadshow: NetShutdown, then AddNetInterface with your interface name).
+
+  @{"s2stat" link S2stat} shows the priority in use as TaskPri.
+
+@endnode
+
+@node Client "client"
+
+  client - end-to-end network test
+
+  Usage:   client SERVERIP/A,BENCH/S
+
+      SERVERIP   address of the computer running the test server
+      BENCH      also measure throughput (see below)
+
+  client tests the driver together with a server program on another
+  computer: the server is in the source code (src/Tools/macOS), built
+  with "make server". Start the server first; it prints its own
+  addresses and waits on TCP and UDP port 10203. It serves one run of
+  client and then exits, so start it again for every run.
+
+  client then goes through these steps, printing as it goes:
+
+  1. Handshake. "Connected!" and "Received handshake: Hello, Client!".
+
+  2. Receive test. The server sends 14 packets of 64 to 4096 bytes, odd
+     and even sizes. For each, client prints the size and either
+     "OK: Pattern verified" or the error found. Ends with
+     "RX test complete: 14 packets received, 0 errors".
+
+  3. Send test. client sends the same 14 sizes back; each is checked by
+     the server, which answers "RX-ACK:n". Ends with "TX test complete".
+
+  4. Byte order test. A 22-byte structure of mixed field sizes goes each
+     way and is checked field by field: "PASSED" or "FAILED" for each
+     direction.
+
+  5. Frame size test. UDP datagrams that fill exactly one Ethernet frame,
+     from the shortest (60 bytes) to the longest (1514 bytes), are echoed
+     by the server. Each size is tried up to 3 times and prints:
+
+         OK            the echo came back unchanged
+         LOST          no echo within 2 seconds, 3 times
+         echo differs  an echo came back damaged
+
+     The TCP steps above cannot catch frames of one size getting lost,
+     because TCP resends them or uses smaller ones. This step can: a
+     LOST near 1514 bytes means full-size frames do not get through.
+
+  6. Benchmark, with BENCH only. The server sends 4 MB, then client sends
+     4 MB back, with no disk involved, and client prints the speed of
+     each direction in KB/s. Results vary between runs, so compare
+     several. Transfers through the network between the two computers
+     also count: a lossy cable or switch shows up as lower and more
+     variable figures.
+
+  The last line sums up the errors of the receive, send and frame size
+  tests. client returns 0 if everything passed, 1 otherwise.
+
+@endnode
+
+@node S2stat "s2stat"
+
+  s2stat - the driver's diagnostic counters
+
+  Usage:   s2stat [unit]
+
+  s2stat prints the driver's counters for a unit (default 0). It works
+  while the TCP/IP stack has the unit open, and even if the driver's
+  unit task hangs. Run it twice a few seconds apart and compare.
+
+  Each line shows a counter's name, its value in decimal and in hex.
+
+  Unit task and card setup
+
+    TaskState     what the unit task is doing: waiting, handling
+                  requests, servicing card, receiving, sending
+    TaskPri       priority of the unit task
+    MMUInhibit    1 if mmu.library reports the card's registers mapped
+                  cache-inhibited (no cache flushes needed for them)
+    DmaUncached   the same for the DMA memory of the descriptor rings
+                  and frame buffers
+    ChipVersion   the chip version bits from the card
+    PhyStatus     link state: $02 link, $04 10 Mbit/s, $08 100 Mbit/s,
+                  $10 1000 Mbit/s, $01 full duplex
+    LinkChanges   times the link went up or down
+
+  Requests from the stack
+
+    ReadsQueued   receive requests from the stack
+    WritesQueued  frames the stack asked to send
+
+  Interrupts
+
+    Interrupts    interrupts from the card
+    ServiceRuns   times the unit task handled the card
+    IntSeen       every interrupt status bit seen so far
+    LastIntStatus the last interrupt status
+    SysErrors     PCI bus errors reported by the card
+
+  Receive
+
+    RxFrames      frames the card received
+    RxDelivered   frames handed to the stack
+    RxNoReader    frames dropped because the stack was not waiting for
+                  their packet type
+    LastDropType  the packet type of the last one
+    RxRingNext    the driver's position in the receive ring
+
+  Receive errors
+
+    RxRingFull    times the receive ring was full: frames were lost
+                  because the unit task was too slow
+    RxFifoOver    times the card's receive FIFO overflowed
+    RxMissed      frames the card could not store
+    RxErrors      frames the card marked bad (CRC error, too short or
+                  too long)
+    LastRxStatus  the status of the last one
+
+  Transmit
+
+    TxStarted     frames given to the card
+    TxDone        frames the card reported sent
+    TxRingFull    times frames had to wait for the card
+    TxInFlight    frames given to the card and not yet sent
+
+  Transmit errors
+
+    TxErrors      transmit errors reported by the card
+
+@endnode
+
+@node License "License"
+
+  License
+
+  Copyright (c) 2025-2026 Steen Lund
+
+  openpci-rtl8169.device, client and s2stat are released under the MIT
+  license, in LICENSE.txt. The 32-bit division routines linked into the
+  driver are from libnix and are in the public domain.
+
+  This software comes with ABSOLUTELY NO WARRANTY.
+
+  Source code: https://github.com/steen-lund/openpci-rtl8169
+
+@endnode
