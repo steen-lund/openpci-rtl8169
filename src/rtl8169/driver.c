@@ -45,12 +45,35 @@
 _Static_assert((RX_RING & (RX_RING - 1)) == 0 && (TX_RING & (TX_RING - 1)) == 0, "ring sizes");
 _Static_assert(BUF_SIZE >= ETHER_MAX_FRAME + ETHER_CRC_LEN && (BUF_SIZE & 15) == 0, "buffer size");
 
-#define DMA_SIZE    (RING_ALIGN + (RX_RING + TX_RING) * (sizeof(struct RtlDesc) + BUF_SIZE))
+/* Guard bytes, which the card must never write: GUARD_TAIL bytes at the end of every     */
+/* receive buffer (a frame with CRC is at most 1518 bytes) and DMA_GUARD bytes after the    */
+/* last buffer. CheckGuards() reports on serial when they change.                           */
+#define GUARD_FILL  0xA5
+#define GUARD_TAIL  16
+#define DMA_GUARD   256
+_Static_assert(BUF_SIZE - GUARD_TAIL >= ETHER_MAX_FRAME + ETHER_CRC_LEN, "guard overlaps frames");
+
+#define DMA_SIZE    (RING_ALIGN + (RX_RING + TX_RING) * (sizeof(struct RtlDesc) + BUF_SIZE) + DMA_GUARD)
 
 /* PCI burst sizes for the card's DMA, see TXCFG_DMA_SHIFT: 6 = 1024 bytes. Smaller bursts  */
 /* may help a bridge that has trouble with long ones.                                        */
 #define TX_DMA_BURST 6
 #define RX_DMA_BURST 6
+
+/* Experiments for bring-up, without rebuilding: SetEnv openpci-rtl8169.flags <n>, then */
+/* restart the network. Read when a unit starts; s2stat shows them as XFlags.              */
+#define XFLAGS_VAR      "openpci-rtl8169.flags"
+#define XF_NOMULRW      0x01    /* do not let the card use PCI read multiple / line commands */
+#define XF_SMALLBURST   0x02    /* PCI bursts of 256 bytes instead of 1024 */
+#define XF_NODESCSWAP   0x04    /* store descriptors big-endian (a bridge that swaps DMA data) */
+#define XF_NOPHYRESTART 0x08    /* leave the PHY alone: no autonegotiation restart */
+#define XF_TXONLY       0x10    /* receive off: the card only reads host memory (DMA test) */
+#define XF_RXNODESC     0x20    /* receive on, but no receive descriptor given to the card, so */
+                                /* it writes no frames to host memory (DMA test)                */
+#define XF_SCAN         0x40    /* on S2_GETSPECIALSTATS, search RAM for the transmit write-back */
+                                /* that did not arrive, see ScanForWriteBack() (DMA test)        */
+#define XF_FORCESYNC    0x80    /* flush the data cache around DMA memory even if mmu.library    */
+                                /* reports it cache-inhibited                                     */
 
 /* Interrupts the driver handles */
 #define INTMASK     (INT_SYSERR | INT_LINKCHG | INT_RXDESCUNAVAIL | INT_RXFIFOOVER | \
@@ -139,6 +162,9 @@ static inline ULONG le32(ULONG x)
 #define W16(o, v)   (*(volatile UWORD *)(ud->ud_Regs + (o)) = le16(v))
 #define W32(o, v)   (*(volatile ULONG *)(ud->ud_Regs + (o)) = le32(v))
 
+/* Descriptor fields: little-endian, unless XF_NODESCSWAP says the bridge swaps DMA data */
+#define DESC32(x)   ((ud->ud_XFlags & XF_NODESCSWAP) ? (ULONG)(x) : le32(x))
+
 ///
 /// diagnostics
 
@@ -181,6 +207,9 @@ enum
     DG_RXMISSED,      /* card tally: frames the card could not store */
     DG_RXERRORS,      /* frames the card handed back marked bad (CRC, runt, too long) */
     DG_LASTRXSTATUS,  /* the receive status of the last such frame */
+    DG_GUARDHITS,     /* guard bytes the card overwrote: it wrote outside the frame buffers */
+    DG_LASTGUARDHIT,  /* offset in the DMA block of the last one, see CheckGuards() */
+    DG_DESCADDRBAD,   /* receive descriptors handed back with a changed buffer address */
 
     /* Transmit */
     DG_TXSTARTED,     /* frames handed to the card */
@@ -190,6 +219,24 @@ enum
 
     /* Transmit errors */
     DG_TXERRORS,      /* transmit error interrupts */
+    DG_LASTPCISTATUS, /* PCI status when the card last reported a bus error (SysErrors) */
+
+    /* Card registers, read when the counters are requested */
+    DG_XFLAGS,        /* experiment flags, XF_* */
+    DG_PCICMDSTATUS,  /* PCI status << 16 | PCI command */
+    DG_REGCHIPCMD,    /* CHIPCMD */
+    DG_REGINTSTATUS,  /* INTRSTATUS */
+    DG_REGINTMASK,    /* INTRMASK */
+    DG_REGTXCONFIG,   /* TXCONFIG */
+    DG_REGRXCONFIG,   /* RXCONFIG */
+    DG_REGCPLUSCMD,   /* CPLUSCMD */
+    DG_REGTXDESC,     /* TXDESC_LO: transmit ring address the card has */
+    DG_REGRXDESC,     /* RXDESC_LO: receive ring address the card has */
+    DG_TXDESCTAIL,    /* opts1 of the oldest transmit descriptor in use, as stored in memory */
+    DG_TXTAILOPTS2,   /* ... its opts2 */
+    DG_TXTAILADDR,    /* ... its addr_lo */
+    DG_TXTAILADDRHI,  /* ... its addr_hi */
+    DG_RXDESCNEXT,    /* opts1 of the next receive descriptor, as stored in memory */
     DG_COUNT
 };
 
@@ -226,11 +273,30 @@ static const char *const DiagNames[DG_COUNT] =
     [DG_RXMISSED] = "RxMissed",
     [DG_RXERRORS] = "RxErrors",
     [DG_LASTRXSTATUS] = "LastRxStatus",
+    [DG_GUARDHITS] = "GuardHits",
+    [DG_LASTGUARDHIT] = "LastGuardHit",
+    [DG_DESCADDRBAD] = "DescAddrBad",
     [DG_TXSTARTED] = "TxStarted",
     [DG_TXDONE] = "TxDone",
     [DG_TXRINGFULL] = "TxRingFull",
     [DG_TXINFLIGHT] = "TxInFlight",
     [DG_TXERRORS] = "TxErrors",
+    [DG_LASTPCISTATUS] = "LastPciStatus",
+    [DG_XFLAGS] = "XFlags",
+    [DG_PCICMDSTATUS] = "PciCmdStatus",
+    [DG_REGCHIPCMD] = "ChipCmd",
+    [DG_REGINTSTATUS] = "IntrStatus",
+    [DG_REGINTMASK] = "IntrMask",
+    [DG_REGTXCONFIG] = "TxConfig",
+    [DG_REGRXCONFIG] = "RxConfig",
+    [DG_REGCPLUSCMD] = "CPlusCmd",
+    [DG_REGTXDESC] = "TxDescAddr",
+    [DG_REGRXDESC] = "RxDescAddr",
+    [DG_TXDESCTAIL] = "TxDescTail",
+    [DG_TXTAILOPTS2] = "TxTailOpts2",
+    [DG_TXTAILADDR] = "TxTailAddr",
+    [DG_TXTAILADDRHI] = "TxTailAddrHi",
+    [DG_RXDESCNEXT] = "RxDescNext",
 };
 
 #define DIAG(n) (ud->ud_Diag[n])
@@ -266,7 +332,10 @@ struct UnitData
     struct Library *ud_DOSBase;
     struct Library *ud_TimerBase;
     struct Library *ud_MMUBase;      /* optional, see is_cache_inhibited() */
-    struct Interrupt *ud_Interrupt;
+    struct Interrupt ud_IntServer;   /* in the unit, not a separate allocation */
+    UBYTE ud_IntInstalled;
+    UWORD ud_IntMask;                /* interrupts enabled on the card, INTMASK or less */
+    UBYTE *ud_Guard;                 /* DMA_GUARD bytes after the last buffer */
     struct Task *ud_Task;
     struct MsgPort *ud_TaskPort;
     struct MinList ud_RxQueue;
@@ -287,7 +356,6 @@ struct UnitData
     ULONG ud_TxBufPhys[TX_RING];
 
     /* Ring state, unit task only */
-    struct IOSana2Req *ud_TxReq[TX_RING];  /* request whose frame is in each transmit descriptor */
     UWORD ud_RxNext;                 /* next receive descriptor the card hands back */
     UWORD ud_TxHead;                 /* next free transmit descriptor */
     UWORD ud_TxTail;                 /* oldest transmit descriptor in use */
@@ -307,6 +375,8 @@ struct UnitData
     UBYTE ud_IntMasked;       /* card interrupts masked by us; only decides IntCode()'s return value */
     UBYTE ud_RegsUncached;    /* registers mapped cache-inhibited: no cache flushes for them */
     UBYTE ud_DmaUncached;     /* DMA memory cache-inhibited: no cache flushes for it */
+    UBYTE ud_XFlags;          /* experiment flags, XF_* */
+    UBYTE ud_ChipCmdReported; /* WatchChipCmd() has reported */
 };
 
 typedef BOOL (*BuffFunc)(register APTR to reg(a0), register APTR from reg(a1), register ULONG n reg(d0));
@@ -535,6 +605,7 @@ APTR DevClose(register struct IOSana2Req *req reg(a1), register struct DevData *
 {
     USE(SysBase)
 
+    DBG("DevClose() called.");
     CloseUnit(dd, (struct UnitData *)req->ios2_Req.io_Unit);
 
     if (req->ios2_BufferManagement)
@@ -697,7 +768,7 @@ ULONG DevAbortIO(register struct IOSana2Req *req reg(a1), register struct DevDat
     struct MinNode *node;
     struct SignalSemaphore *sem;
 
-    DBG1("DevAbortIO: aborting $%08lx.", req);
+    DBG2("DevAbortIO: aborting $%08lx, command %ld.", req, req->ios2_Req.io_Command);
     switch (req->ios2_Req.io_Command)
     {
     case CMD_READ:
@@ -1078,27 +1149,65 @@ static void ReleaseHardware(struct DevData *dd, struct UnitData *ud)
 }
 
 ///
+/// PciAddress()
+
+/* The address under which the card reaches 'len' bytes of DMA memory at 'logical', or 0.  */
+/*                                                                                          */
+/* On the G-Rex, PCI cards reach CPU board memory directly, and AllocateDMAMemoryForBoard()  */
+/* hands out such memory. But pci_logic_to_physic_addr() only translates addresses in the    */
+/* PCI window and returns NULL for it (openpci 40.16). G-Rex drivers have always given the   */
+/* card the physical 68k address of memory on the CPU board, so do that there: CachePreDMA() */
+/* returns it (with mmu.library, past any remapping) and says how much of the range is       */
+/* contiguous. Only on the G-Rex: on other bridges the card cannot reach host memory at all. */
+
+static ULONG PciAddress(struct UnitData *ud, APTR logical, ULONG len)
+{
+    USE_U(SysBase)
+    USE_U(OpenPciBase)
+    ULONG phys, plen;
+
+    if ((phys = (ULONG)pci_logic_to_physic_addr(logical, ud->ud_PciDev)))
+        return phys;
+    if (!(pci_bus() & (GrexA1200Bus | GrexA4000Bus)))
+        return 0;
+
+    plen = len;
+    phys = (ULONG)CachePreDMA(logical, &plen, 0);
+    CachePostDMA(logical, &plen, 0);
+    return plen >= len ? phys : 0;
+}
+
+///
 /// AllocRings()
 
 /* Allocates the descriptor rings and every descriptor's buffer in one block of DMA memory  */
 /* from openpci, which knows whether the card can reach host memory or needs memory on the */
 /* PCI bus. Layout: receive ring, transmit ring (both 256-byte aligned), then the buffers.   */
-/* Each part's PCI address is looked up once here.                                          */
+/* Each part's PCI address is looked up once here, see PciAddress().                        */
 
 static BOOL AllocRings(struct UnitData *ud)
 {
+    USE_U(SysBase)
     USE_U(OpenPciBase)
     UBYTE *p;
     ULONG phys;
     WORD i;
 
     /* Cache-inhibited memory saves the cache flushes; take cacheable memory if that fails */
-    if (!(ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI | MEM_NONCACHEABLE)) &&
-        !(ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI)))
+    ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI | MEM_NONCACHEABLE);
+    if (!ud->ud_DmaMem)
+        ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI);
+    if (!ud->ud_DmaMem)
     {
         INIT_DBG1("RTL8169: no DMA memory (%ld bytes)", DMA_SIZE);
         return FALSE;
     }
+
+    /* The block was ordinary, cacheable memory until now. Even if it is cache-inhibited    */
+    /* from here on, the data cache may still hold valid (and dirty) lines of it, which the */
+    /* CPU would go on reading, and which would later be written over what the card put     */
+    /* there. Push and invalidate them before anything is written.                          */
+    CacheClearE(ud->ud_DmaMem, DMA_SIZE, CACRF_ClearD);
 
     /* The rest of the block is cleared below; MEMF_CLEAR is not available here */
     p = (UBYTE *)(((ULONG)ud->ud_DmaMem + RING_ALIGN - 1) & ~(RING_ALIGN - 1));
@@ -1110,19 +1219,20 @@ static BOOL AllocRings(struct UnitData *ud)
         ud->ud_RxBuf[i] = p;
     for (i = 0; i < TX_RING; i++, p += BUF_SIZE)
         ud->ud_TxBuf[i] = p;
+    ud->ud_Guard = p;   /* DMA_GUARD bytes are left in the block after the alignment */
 
-    ud->ud_RxRingPhys = (ULONG)pci_logic_to_physic_addr(ud->ud_RxRing, ud->ud_PciDev);
-    ud->ud_TxRingPhys = (ULONG)pci_logic_to_physic_addr(ud->ud_TxRing, ud->ud_PciDev);
+    ud->ud_RxRingPhys = PciAddress(ud, ud->ud_RxRing, RX_RING * sizeof(struct RtlDesc));
+    ud->ud_TxRingPhys = PciAddress(ud, ud->ud_TxRing, TX_RING * sizeof(struct RtlDesc));
     phys = ud->ud_RxRingPhys && ud->ud_TxRingPhys;
     for (i = 0; i < RX_RING; i++)
     {
-        ud->ud_RxBufPhys[i] = (ULONG)pci_logic_to_physic_addr(ud->ud_RxBuf[i], ud->ud_PciDev);
+        ud->ud_RxBufPhys[i] = PciAddress(ud, ud->ud_RxBuf[i], BUF_SIZE);
         if (!ud->ud_RxBufPhys[i])
             phys = 0;
     }
     for (i = 0; i < TX_RING; i++)
     {
-        ud->ud_TxBufPhys[i] = (ULONG)pci_logic_to_physic_addr(ud->ud_TxBuf[i], ud->ud_PciDev);
+        ud->ud_TxBufPhys[i] = PciAddress(ud, ud->ud_TxBuf[i], BUF_SIZE);
         if (!ud->ud_TxBufPhys[i])
             phys = 0;
     }
@@ -1132,7 +1242,8 @@ static BOOL AllocRings(struct UnitData *ud)
         return FALSE;
     }
 
-    ud->ud_DmaUncached = is_cache_inhibited(ud, (ULONG)ud->ud_DmaMem, DMA_SIZE);
+    ud->ud_DmaUncached = is_cache_inhibited(ud, (ULONG)ud->ud_DmaMem, DMA_SIZE) &&
+                         !(ud->ud_XFlags & XF_FORCESYNC);
     DIAG(DG_DMAUNCACHED) = ud->ud_DmaUncached;
     INIT_DBG2("RTL8169: DMA memory at $%08lx, PCI address $%08lx", ud->ud_RxRing, ud->ud_RxRingPhys);
     INIT_DBG1("RTL8169: DMA memory cache-inhibited: %ld", (LONG)ud->ud_DmaUncached);
@@ -1168,21 +1279,39 @@ static void InitRings(struct UnitData *ud)
         struct RtlDesc *d = &ud->ud_RxRing[i];
 
         d->opts2 = 0;
-        d->addr_lo = le32(ud->ud_RxBufPhys[i]);
+        d->addr_lo = DESC32(ud->ud_RxBufPhys[i]);
         d->addr_hi = 0;
-        d->opts1 = le32(DESC_OWN | (i == RX_RING - 1 ? DESC_RINGEND : 0) | BUF_SIZE);
+        d->opts1 = DESC32(((ud->ud_XFlags & XF_RXNODESC) ? 0 : DESC_OWN) |
+                          (i == RX_RING - 1 ? DESC_RINGEND : 0) | BUF_SIZE);
     }
     for (i = 0; i < TX_RING; i++)
     {
         struct RtlDesc *d = &ud->ud_TxRing[i];
 
         d->opts2 = 0;
-        d->addr_lo = le32(ud->ud_TxBufPhys[i]);
+        d->addr_lo = DESC32(ud->ud_TxBufPhys[i]);
         d->addr_hi = 0;
-        d->opts1 = le32(i == TX_RING - 1 ? DESC_RINGEND : 0);
+        d->opts1 = DESC32(i == TX_RING - 1 ? DESC_RINGEND : 0);
     }
     DmaSync(ud, ud->ud_RxRing, (RX_RING + TX_RING) * sizeof(struct RtlDesc));
     ud->ud_RxNext = ud->ud_TxHead = ud->ud_TxTail = 0;
+
+    for (i = 0; i < RX_RING; i++)
+    {
+        UBYTE *g = ud->ud_RxBuf[i] + BUF_SIZE - GUARD_TAIL;
+        WORD k;
+
+        for (k = 0; k < GUARD_TAIL; k++)
+            g[k] = GUARD_FILL;
+        DmaSync(ud, g, GUARD_TAIL);
+    }
+    {
+        WORD k;
+
+        for (k = 0; k < DMA_GUARD; k++)
+            ud->ud_Guard[k] = GUARD_FILL;
+        DmaSync(ud, ud->ud_Guard, DMA_GUARD);
+    }
     ud->ud_TxCount = 0;
 }
 
@@ -1271,6 +1400,36 @@ static void ReadLinkStatus(struct UnitData *ud)
 }
 
 ///
+/// WatchChipCmd()
+
+/* Bring-up aid, debug builds only: reports on serial, once per going online, when the     */
+/* card's transmitter or receiver turns off by itself, and where the driver noticed.       */
+#if PDEBUG
+static void WatchChipCmd(struct UnitData *ud, const char *where)
+{
+    UBYTE cmd;
+
+    if (ud->ud_ChipCmdReported)
+        return;
+    RegSync(ud);
+    cmd = R8(RTL_CHIPCMD);
+    if ((cmd & CHIPCMD_TXENB) == 0 || ((cmd & CHIPCMD_RXENB) == 0 && !(ud->ud_XFlags & XF_TXONLY)))
+    {
+        USE_U(OpenPciBase)
+
+        ud->ud_ChipCmdReported = TRUE;
+        KPrintF("RTL8169: CHIPCMD $%02lx in %s: INTRSTATUS $%04lx, RXCONFIG $%08lx, PCI status $%04lx\n",
+                (LONG)cmd, (LONG)where, (LONG)R16(RTL_INTRSTATUS), R32(RTL_RXCONFIG),
+                (LONG)pci_read_config_word(PCI_STATUS, ud->ud_PciDev));
+        KPrintF("RTL8169: frames sent %ld, received %ld, service runs %ld\n",
+                DIAG(DG_TXSTARTED), DIAG(DG_RXFRAMES), DIAG(DG_SERVICERUNS));
+    }
+}
+#else
+#define WatchChipCmd(ud, where)
+#endif
+
+///
 /// IntCode()
 
 /* Interrupt server. It does no packet work: it only masks the card's interrupts (which   */
@@ -1289,7 +1448,7 @@ LONG IntCode(register struct UnitData *ud reg(a1))
     status = R16(RTL_INTRSTATUS);
 
     /* 0xFFFF: the card does not answer (gone, or in reset) */
-    if (!(status & INTMASK) || status == 0xFFFF)
+    if (!(status & ud->ud_IntMask) || status == 0xFFFF)
         return 0;
 
     /* Always mask and signal when something is pending, so the line is released whatever  */
@@ -1312,36 +1471,28 @@ LONG IntCode(register struct UnitData *ud reg(a1))
 
 static BOOL InstallInterrupt(struct UnitData *ud)
 {
-    USE_U(SysBase)
     USE_U(OpenPciBase)
-    struct Interrupt *intr;
+    struct Interrupt *intr = &ud->ud_IntServer;
 
-    if ((intr = AllocMem(sizeof(struct Interrupt), MEMF_PUBLIC | MEMF_CLEAR)))
-    {
-        intr->is_Node.ln_Type = NT_INTERRUPT;
-        intr->is_Node.ln_Name = ud->ud_Name;
-        intr->is_Data = ud;
-        intr->is_Code = (APTR)IntCode;
-        if (pci_add_intserver(intr, ud->ud_PciDev))
-        {
-            ud->ud_Interrupt = intr;
-            return TRUE;
-        }
-        FreeMem(intr, sizeof(struct Interrupt));
-    }
-    return FALSE;
+    intr->is_Node.ln_Type = NT_INTERRUPT;
+    intr->is_Node.ln_Pri = 0;
+    intr->is_Node.ln_Name = ud->ud_Name;
+    intr->is_Data = ud;
+    intr->is_Code = (APTR)IntCode;
+    if (!pci_add_intserver(intr, ud->ud_PciDev))
+        return FALSE;
+    ud->ud_IntInstalled = TRUE;
+    return TRUE;
 }
 
 static void RemoveInterrupt(struct UnitData *ud)
 {
-    USE_U(SysBase)
     USE_U(OpenPciBase)
 
-    if (ud->ud_Interrupt)
+    if (ud->ud_IntInstalled)
     {
-        pci_rem_intserver(ud->ud_Interrupt, ud->ud_PciDev);
-        FreeMem(ud->ud_Interrupt, sizeof(struct Interrupt));
-        ud->ud_Interrupt = NULL;
+        pci_rem_intserver(&ud->ud_IntServer, ud->ud_PciDev);
+        ud->ud_IntInstalled = FALSE;
     }
 }
 
@@ -1369,11 +1520,28 @@ static void SetMagicReg(struct UnitData *ud, ULONG version)
 
 static BOOL GoOnline(struct UnitData *ud)
 {
-    ULONG version;
+    ULONG version, burst;
     UWORD cplus;
+
+    /* Clear PCI error bits left from before (write 1 to clear), so the PCI status in   */
+    /* s2stat only shows errors from now on                                             */
+    {
+        USE_U(OpenPciBase)
+        UWORD pcistatus = pci_read_config_word(PCI_STATUS, ud->ud_PciDev);
+
+        DBG1("RTL8169: PCI status before going online $%04lx", pcistatus);
+        pci_write_config_word(PCI_STATUS, pcistatus & PCI_STATUS_ERRBITS, ud->ud_PciDev);
+    }
 
     ChipReset(ud);
     InitRings(ud);
+    ud->ud_ChipCmdReported = FALSE;
+
+    /* Let the PHY negotiate the link afresh; a link change interrupt reports the result.   */
+    /* Done before the configuration below, as Linux does. Fiber (TBI) cards have no MII PHY. */
+    RegSync(ud);
+    if (!(R8(RTL_PHYSTATUS) & PHY_TBI) && !(ud->ud_XFlags & XF_NOPHYRESTART))
+        PhyWrite(ud, MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
 
     RegSync(ud);
     version = R32(RTL_TXCONFIG) & TXCFG_HWVER_MASK;
@@ -1382,7 +1550,8 @@ static BOOL GoOnline(struct UnitData *ud)
     W8(RTL_CFG9346, CFG9346_UNLOCK);
     W8(RTL_EARLYTXTHRES, 0x3F);                     /* no early transmit: whole frame first */
     cplus = R16(RTL_CPLUSCMD) & ~(CPLUS_RXVLAN | CPLUS_RXCHKSUM | CPLUS_PCIDAC);
-    cplus |= CPLUS_PCIMULRW;
+    if (!(ud->ud_XFlags & XF_NOMULRW))
+        cplus |= CPLUS_PCIMULRW;
     if (version == 0x00800000 || version == 0x04000000)  /* RTL8169S, RTL8110S */
         cplus |= 0x4000;                            /* analog PLL, as Linux does */
     W16(RTL_CPLUSCMD, cplus);
@@ -1397,33 +1566,34 @@ static BOOL GoOnline(struct UnitData *ud)
     W8(RTL_CFG9346, CFG9346_LOCK);
 
     /* The RTL8169 takes its transmit and receive configuration only while enabled */
-    W8(RTL_CHIPCMD, CHIPCMD_TXENB | CHIPCMD_RXENB);
-    W32(RTL_TXCONFIG, (3UL << TXCFG_IFG_SHIFT) | ((ULONG)TX_DMA_BURST << TXCFG_DMA_SHIFT));
-    W32(RTL_RXCONFIG, (7UL << RXCFG_FIFO_SHIFT) | ((ULONG)RX_DMA_BURST << RXCFG_DMA_SHIFT) |
+    W8(RTL_CHIPCMD, (ud->ud_XFlags & XF_TXONLY) ? CHIPCMD_TXENB : CHIPCMD_TXENB | CHIPCMD_RXENB);
+    burst = (ud->ud_XFlags & XF_SMALLBURST) ? 4 : TX_DMA_BURST;
+    W32(RTL_TXCONFIG, (3UL << TXCFG_IFG_SHIFT) | (burst << TXCFG_DMA_SHIFT));
+    burst = (ud->ud_XFlags & XF_SMALLBURST) ? 4 : RX_DMA_BURST;
+    W32(RTL_RXCONFIG, (7UL << RXCFG_FIFO_SHIFT) | (burst << RXCFG_DMA_SHIFT) |
                       RXCFG_ACCEPT_BCAST | RXCFG_ACCEPT_MCAST | RXCFG_ACCEPT_MYPHYS |
                       ((ud->ud_Flags & UF_PROMISCUOUS) ? RXCFG_ACCEPT_ALLPHYS : 0));
     W32(RTL_MAR0, 0xFFFFFFFF);                      /* all multicast frames */
     W32(RTL_MAR4, 0xFFFFFFFF);
     W32(RTL_RXMISSED, 0);
     RegSync(ud);
-
-    if (!InstallInterrupt(ud))
-    {
-        W8(RTL_CHIPCMD, 0);
-        RegSync(ud);
-        return FALSE;
-    }
+    DBG2("RTL8169: after enabling, CHIPCMD $%02lx, CPLUSCMD $%04lx", R8(RTL_CHIPCMD), R16(RTL_CPLUSCMD));
+    DBG2("RTL8169: TXCONFIG $%08lx, RXCONFIG $%08lx", R32(RTL_TXCONFIG), R32(RTL_RXCONFIG));
 
     W16(RTL_INTRSTATUS, 0xFFFF);
-    ud->ud_IntMasked = FALSE;
-    W16(RTL_INTRMASK, INTMASK);
     RegSync(ud);
+    WatchChipCmd(ud, "GoOnline after clearing INTRSTATUS");
+    /* DMA test without receive descriptors: "no descriptor" would be raised for every frame */
+    ud->ud_IntMask = (ud->ud_XFlags & XF_RXNODESC) ?
+                     INTMASK & ~(INT_RXDESCUNAVAIL | INT_RXOK | INT_RXERR | INT_RXFIFOOVER) : INTMASK;
+    ud->ud_IntMasked = FALSE;
+    W16(RTL_INTRMASK, ud->ud_IntMask);
+    RegSync(ud);
+    WatchChipCmd(ud, "GoOnline after setting INTRMASK");
 
-    /* Let the PHY negotiate the link afresh; a link change interrupt reports the result. */
-    /* Fiber (TBI) cards have no MII PHY.                                                  */
     ReadLinkStatus(ud);
-    if (!(DIAG(DG_PHYSTATUS) & PHY_TBI))
-        PhyWrite(ud, MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
+    DBG2("RTL8169: online, chip version $%08lx, PHY status $%02lx", version, DIAG(DG_PHYSTATUS));
+    WatchChipCmd(ud, "GoOnline");
     return TRUE;
 }
 
@@ -1447,7 +1617,6 @@ static void GoOffline(struct UnitData *ud)
     W32(RTL_RXMISSED, 0);
     W16(RTL_INTRSTATUS, 0xFFFF);
     RegSync(ud);
-    RemoveInterrupt(ud);
 }
 
 ///
@@ -1480,10 +1649,26 @@ static struct UnitData *InitializeUnit(struct DevData *dd, LONG unit)
     ud->ud_TxQueue.mlh_TailPred = (struct MinNode *)&ud->ud_TxQueue.mlh_Head;
     InitSemaphore(&ud->ud_TxSem);
 
+    {
+        USE(DOSBase)
+        UBYTE buffer[16];
+        LONG value;
+
+        if (GetVar(XFLAGS_VAR, buffer, sizeof(buffer), 0) > 0 && StrToLong(buffer, &value) > 0)
+            ud->ud_XFlags = value;
+        DIAG(DG_XFLAGS) = ud->ud_XFlags;
+        if (ud->ud_XFlags)
+            INIT_DBG1("RTL8169: experiment flags $%02lx", (LONG)ud->ud_XFlags);
+    }
+
     if (FindHardware(dd, ud, unit))
     {
         ud->ud_RegsUncached = is_cache_inhibited(ud, (ULONG)ud->ud_Regs, RTL_REGS_SIZE);
         DIAG(DG_MMUINHIBIT) = ud->ud_RegsUncached;
+
+        INIT_DBG2("RTL8169: PCI cache line size %ld, latency timer %ld",
+                  (LONG)pci_read_config_byte(PCI_CACHE_LINE_SIZE, ud->ud_PciDev),
+                  (LONG)pci_read_config_byte(PCI_LATENCY_TIMER, ud->ud_PciDev));
 
         /* The card fetches descriptors and frames itself */
         if (!pci_set_master(ud->ud_PciDev))
@@ -1493,7 +1678,14 @@ static struct UnitData *InitializeUnit(struct DevData *dd, LONG unit)
             /* The address the card loaded from its EEPROM, before anything rewrites it */
             GetHwAddress(ud);
             ChipReset(ud);
-            if (RunTask(dd, ud))
+
+            /* The interrupt server stays installed as long as the unit exists; the card's */
+            /* interrupts are masked while it is offline. It needs the unit task, which it */
+            /* signals. Installed before any configuration: on the G-Rex, calling         */
+            /* pci_add_intserver() after the card was configured (in GoOnline()) reset its */
+            /* CHIPCMD, TXCONFIG and RXCONFIG (openpci 40.16, seen 26.11.2026).            */
+            ud->ud_IntMasked = TRUE;
+            if (RunTask(dd, ud) && InstallInterrupt(ud))
             {
                 dd->dd_Units[unit] = ud;
                 INIT_DBG1("%s initialized.", ud->ud_Name);
@@ -1516,12 +1708,16 @@ static void ExpungeUnit(struct DevData *dd, struct UnitData *ud)
         return;
 
     /* The unit task takes the card offline and returns all requests before it exits */
+    DBG("ExpungeUnit(): stopping the unit task.");
     if (ud->ud_Task)
         KillTask(dd, ud);
 
     /* Make sure the card does not touch the DMA memory any more before it is freed */
+    DBG("ExpungeUnit(): resetting the card, removing the interrupt server.");
     if (ud->ud_Regs)
         ChipReset(ud);
+    RemoveInterrupt(ud);
+    DBG("ExpungeUnit(): releasing DMA memory and the card.");
     FreeRings(ud);
     ReleaseHardware(dd, ud);
 
@@ -1590,6 +1786,75 @@ static void S2GetGlobalStats(struct UnitData *ud, struct IOSana2Req *req)
 }
 
 ///
+/// ScanForWriteBack()
+
+/* DMA test (XF_SCAN): the card has sent the frame of the oldest transmit descriptor in    */
+/* use, so it has written the descriptor's first word back with the owner bit cleared. If  */
+/* that did not arrive in the descriptor, search all RAM exec knows for the value, as      */
+/* stored and with its bytes reversed, and print where it is found on serial: the          */
+/* difference to the descriptor's address shows where the bridge sends the card's writes.  */
+/* Runs in the caller's (s2stat's) context and takes a few seconds.                         */
+
+static void ScanForWriteBack(struct UnitData *ud)
+{
+    struct ExecBase *SysBase = (struct ExecBase *)ud->ud_SysBase;
+    struct RtlDesc *d = &ud->ud_TxRing[ud->ud_TxTail];
+    ULONG lower[16], upper[16];
+    ULONG stored, expect, mask, swapped, swmask;
+    WORD regions = 0, r, found = 0;
+    struct MemHeader *mh;
+
+    DmaSync(ud, d, sizeof(struct RtlDesc));
+    stored = d->opts1;
+    if (!(DESC32(stored) & DESC_OWN))
+    {
+        KPrintF("RTL8169: scan: descriptor $%08lx was written back ($%08lx), nothing to search\n",
+                (ULONG)d, stored);
+        return;
+    }
+
+    /* Length, first/last fragment and owner bits must match; the card may add status bits */
+    expect = DESC32(DESC32(stored) & ~DESC_OWN);
+    mask = DESC32(TXS_LEN_MASK | DESC_OWN | DESC_FS | DESC_LS);
+    swapped = le32(expect);
+    swmask = le32(mask);
+
+    Forbid();
+    for (mh = (struct MemHeader *)SysBase->MemList.lh_Head;
+         mh->mh_Node.ln_Succ && regions < 16;
+         mh = (struct MemHeader *)mh->mh_Node.ln_Succ)
+    {
+        lower[regions] = ((ULONG)mh->mh_Lower + 3) & ~3UL;
+        upper[regions] = (ULONG)mh->mh_Upper & ~3UL;
+        regions++;
+    }
+    Permit();
+
+    KPrintF("RTL8169: scan: descriptor at $%08lx holds $%08lx, looking for $%08lx (mask $%08lx) in %ld regions\n",
+            (ULONG)d, stored, expect, mask, (LONG)regions);
+    for (r = 0; r < regions; r++)
+    {
+        volatile ULONG *a;
+
+        KPrintF("RTL8169: scan: $%08lx-$%08lx\n", lower[r], upper[r]);
+        for (a = (volatile ULONG *)lower[r]; (ULONG)a < upper[r]; a++)
+        {
+            ULONG v = *a;
+
+            if ((v & mask) == (expect & mask) || (v & swmask) == (swapped & swmask))
+            {
+                if (++found <= 16)
+                    KPrintF("RTL8169: scan: $%08lx at $%08lx (descriptor %s $%08lx)%s\n",
+                            v, (ULONG)a, (LONG)((ULONG)a >= (ULONG)d ? "+" : "-"),
+                            (ULONG)a >= (ULONG)d ? (ULONG)a - (ULONG)d : (ULONG)d - (ULONG)a,
+                            (LONG)((v & mask) == (expect & mask) ? "" : " bytes reversed"));
+            }
+        }
+    }
+    KPrintF("RTL8169: scan: %ld matches\n", (LONG)found);
+}
+
+///
 /// S2GetSpecialStats()
 
 static void S2GetSpecialStats(struct UnitData *ud, struct IOSana2Req *req)
@@ -1606,6 +1871,32 @@ static void S2GetSpecialStats(struct UnitData *ud, struct IOSana2Req *req)
 
     DIAG(DG_TXINFLIGHT) = ud->ud_TxCount;
     DIAG(DG_RXRINGNEXT) = ud->ud_RxNext;
+
+    /* Live card state. Reading these registers changes nothing on the card. */
+    {
+        USE_U(OpenPciBase)
+
+        DIAG(DG_PCICMDSTATUS) = ((ULONG)pci_read_config_word(PCI_STATUS, ud->ud_PciDev) << 16) |
+                                pci_read_config_word(PCI_COMMAND, ud->ud_PciDev);
+        RegSync(ud);
+        DIAG(DG_REGCHIPCMD) = R8(RTL_CHIPCMD);
+        DIAG(DG_REGINTSTATUS) = R16(RTL_INTRSTATUS);
+        DIAG(DG_REGINTMASK) = R16(RTL_INTRMASK);
+        DIAG(DG_REGTXCONFIG) = R32(RTL_TXCONFIG);
+        DIAG(DG_REGRXCONFIG) = R32(RTL_RXCONFIG);
+        DIAG(DG_REGCPLUSCMD) = R16(RTL_CPLUSCMD);
+        DIAG(DG_REGTXDESC) = R32(RTL_TXDESC_LO);
+        DIAG(DG_REGRXDESC) = R32(RTL_RXDESC_LO);
+        DmaSync(ud, ud->ud_RxRing, (RX_RING + TX_RING) * sizeof(struct RtlDesc));
+        DIAG(DG_TXDESCTAIL) = ud->ud_TxRing[ud->ud_TxTail].opts1;
+        DIAG(DG_TXTAILOPTS2) = ud->ud_TxRing[ud->ud_TxTail].opts2;
+        DIAG(DG_TXTAILADDR) = ud->ud_TxRing[ud->ud_TxTail].addr_lo;
+        DIAG(DG_TXTAILADDRHI) = ud->ud_TxRing[ud->ud_TxTail].addr_hi;
+        DIAG(DG_RXDESCNEXT) = ud->ud_RxRing[ud->ud_RxNext].opts1;
+    }
+
+    if ((ud->ud_XFlags & XF_SCAN) && ud->ud_TxCount)
+        ScanForWriteBack(ud);
 
     rec = (struct Sana2SpecialStatRecord *)(hdr + 1);
     for (i = 0; i < DG_COUNT && i < hdr->RecordCountMax; i++)
@@ -1762,13 +2053,13 @@ static void FlushQueues(struct UnitData *ud, LONG err, LONG werr)
 ///
 /// TakeOffline()
 
-/* Unit task only. Stops the card and returns every request the driver holds with          */
-/* S2ERR_OUTOFSERVICE: the frames in the transmit ring and all queued reads and writes.   */
+/* Unit task only. Stops the card, drops the frames still in the transmit ring (their      */
+/* requests were replied when they were copied there) and returns all queued reads and     */
+/* writes with S2ERR_OUTOFSERVICE.                                                          */
 
 static void TakeOffline(struct UnitData *ud)
 {
     USE_U(SysBase)
-    struct IOSana2Req *req;
 
     if (!(ud->ud_Flags & UF_ONLINE))
         return;
@@ -1778,16 +2069,8 @@ static void TakeOffline(struct UnitData *ud)
     ReleaseSemaphore(&ud->ud_TxSem);
     GoOffline(ud);
 
-    while (ud->ud_TxCount)
-    {
-        if ((req = ud->ud_TxReq[ud->ud_TxTail]))
-        {
-            ud->ud_TxReq[ud->ud_TxTail] = NULL;
-            IoDone(ud, req, S2ERR_OUTOFSERVICE, S2WERR_UNIT_OFFLINE);
-        }
-        ud->ud_TxTail = (ud->ud_TxTail + 1) & (TX_RING - 1);
-        ud->ud_TxCount--;
-    }
+    ud->ud_TxTail = ud->ud_TxHead;
+    ud->ud_TxCount = 0;
     FlushQueues(ud, S2ERR_OUTOFSERVICE, S2WERR_UNIT_OFFLINE);
 }
 
@@ -1831,6 +2114,39 @@ static void DeliverFrame(struct UnitData *ud, UBYTE *frame, ULONG len)
 }
 
 ///
+/// CheckGuards()
+
+/* Bring-up aid, in every build: reports (the first few times) when the card has written    */
+/* into guard bytes, that is outside the frame buffers. 'buf' is a receive buffer whose     */
+/* tail to check, or -1 for the guard after the last buffer.                               */
+
+static void CheckGuards(struct UnitData *ud, WORD buf)
+{
+    UBYTE *g = (buf >= 0) ? ud->ud_RxBuf[buf] + BUF_SIZE - GUARD_TAIL : ud->ud_Guard;
+    WORD n = (buf >= 0) ? GUARD_TAIL : DMA_GUARD, k;
+
+    DmaSync(ud, g, n);
+    for (k = 0; k < n; k++)
+    {
+        if (g[k] != GUARD_FILL)
+        {
+            DIAG(DG_GUARDHITS)++;
+            DIAG(DG_LASTGUARDHIT) = (ULONG)(g + k) - (ULONG)ud->ud_RxRing;
+            if (DIAG(DG_GUARDHITS) <= 4)
+                KPrintF("RTL8169: guard byte overwritten at $%08lx (ring + $%lx, %s %ld): $%02lx %02lx %02lx %02lx\n",
+                        (ULONG)(g + k), DIAG(DG_LASTGUARDHIT),
+                        (LONG)((buf >= 0) ? "receive buffer" : "after buffers"), (LONG)buf,
+                        (LONG)g[k], (LONG)(k + 1 < n ? g[k + 1] : 0),
+                        (LONG)(k + 2 < n ? g[k + 2] : 0), (LONG)(k + 3 < n ? g[k + 3] : 0));
+            for (k = 0; k < n; k++)    /* restore, to see the next hit */
+                g[k] = GUARD_FILL;
+            DmaSync(ud, g, n);
+            return;
+        }
+    }
+}
+
+///
 /// ReceiveFrames()
 
 /* Takes every frame the card has handed back from the receive ring, then gives the        */
@@ -1840,6 +2156,10 @@ static void ReceiveFrames(struct UnitData *ud)
 {
     WORD n;
 
+    /* DMA test: the card owns no receive descriptor, so there is nothing to take */
+    if (ud->ud_XFlags & XF_RXNODESC)
+        return;
+
     DIAG(DG_TASKSTATE) = TS_RECEIVE;
     for (n = 0; n < RX_RING; n++)
     {
@@ -1848,11 +2168,21 @@ static void ReceiveFrames(struct UnitData *ud)
         ULONG opts1;
 
         DmaSync(ud, d, sizeof(struct RtlDesc));
-        opts1 = le32(d->opts1);
+        opts1 = DESC32(d->opts1);
         if (opts1 & DESC_OWN)
             break;
 
         DIAG(DG_RXFRAMES)++;
+        if (DESC32(d->addr_lo) != ud->ud_RxBufPhys[i] || d->addr_hi)
+        {
+            DIAG(DG_DESCADDRBAD)++;
+            if (DIAG(DG_DESCADDRBAD) <= 4)
+                KPrintF("RTL8169: receive descriptor %ld came back as $%08lx $%08lx $%08lx $%08lx\n",
+                        (LONG)i, d->opts1, d->opts2, d->addr_lo, d->addr_hi);
+            d->addr_lo = DESC32(ud->ud_RxBufPhys[i]);
+            d->addr_hi = 0;
+        }
+        CheckGuards(ud, i);
         if ((opts1 & (DESC_FS | DESC_LS)) != (DESC_FS | DESC_LS) || (opts1 & RXS_RES) ||
             (opts1 & RXS_LEN_MASK) < ETHER_MIN_FRAME + ETHER_CRC_LEN ||
             (opts1 & RXS_LEN_MASK) > ETHER_MAX_FRAME + ETHER_CRC_LEN)
@@ -1871,7 +2201,7 @@ static void ReceiveFrames(struct UnitData *ud)
         }
 
         /* Back to the card. The buffer address is still in place. */
-        d->opts1 = le32(DESC_OWN | (i == RX_RING - 1 ? DESC_RINGEND : 0) | BUF_SIZE);
+        d->opts1 = DESC32(DESC_OWN | (i == RX_RING - 1 ? DESC_RINGEND : 0) | BUF_SIZE);
         DmaSync(ud, d, sizeof(struct RtlDesc));
         ud->ud_RxNext = (i + 1) & (RX_RING - 1);
     }
@@ -1922,7 +2252,7 @@ static BOOL UploadPacket(struct UnitData *ud, struct IOSana2Req *req, UWORD slot
         frame[len++] = 0;
     DmaSync(ud, frame, len);
 
-    d->opts1 = le32(DESC_OWN | DESC_FS | DESC_LS | (slot == TX_RING - 1 ? DESC_RINGEND : 0) | len);
+    d->opts1 = DESC32(DESC_OWN | DESC_FS | DESC_LS | (slot == TX_RING - 1 ? DESC_RINGEND : 0) | len);
     DmaSync(ud, d, sizeof(struct RtlDesc));
     return TRUE;
 }
@@ -1948,12 +2278,16 @@ static void StartNextWrite(struct UnitData *ud)
         if (!req)
             break;
 
+        /* The frame is in the descriptor's own buffer now, so the request is done: the */
+        /* stack can reuse its buffer at once, and no write can be left waiting on the  */
+        /* card (an AbortIO() could not take it back from there).                       */
         if (UploadPacket(ud, req, ud->ud_TxHead))
         {
-            ud->ud_TxReq[ud->ud_TxHead] = req;
             ud->ud_TxHead = (ud->ud_TxHead + 1) & (TX_RING - 1);
             ud->ud_TxCount++;
             DIAG(DG_TXSTARTED)++;
+            ud->ud_DevStats.PacketsSent++;
+            IoDone(ud, req, S2ERR_NO_ERROR, S2WERR_GENERIC_ERROR);
             started = TRUE;
         }
     }
@@ -1965,34 +2299,29 @@ static void StartNextWrite(struct UnitData *ud)
 
     if (started)
     {
+        WatchChipCmd(ud, "StartNextWrite before poll");
         W8(RTL_TXPOLL, TXPOLL_NPQ);
         RegSync(ud);
+        WatchChipCmd(ud, "StartNextWrite after poll");
     }
 }
 
 ///
 /// ReclaimTx()
 
-/* Replies the write requests whose frames the card has sent and frees their descriptors */
+/* Frees the transmit descriptors whose frames the card has sent */
 static void ReclaimTx(struct UnitData *ud)
 {
     while (ud->ud_TxCount)
     {
         UWORD i = ud->ud_TxTail;
         struct RtlDesc *d = &ud->ud_TxRing[i];
-        struct IOSana2Req *req;
 
         DmaSync(ud, d, sizeof(struct RtlDesc));
-        if (le32(d->opts1) & DESC_OWN)
+        if (DESC32(d->opts1) & DESC_OWN)
             break;
 
-        if ((req = ud->ud_TxReq[i]))
-        {
-            ud->ud_TxReq[i] = NULL;
-            ud->ud_DevStats.PacketsSent++;
-            DIAG(DG_TXDONE)++;
-            IoDone(ud, req, S2ERR_NO_ERROR, S2WERR_GENERIC_ERROR);
-        }
+        DIAG(DG_TXDONE)++;
         ud->ud_TxTail = (i + 1) & (TX_RING - 1);
         ud->ud_TxCount--;
     }
@@ -2008,6 +2337,7 @@ static void ReclaimTx(struct UnitData *ud)
 static void ServiceCard(struct UnitData *ud)
 {
     UWORD status;
+    WORD pass;
 
     if (!(ud->ud_Flags & UF_ONLINE))
         return;
@@ -2017,15 +2347,19 @@ static void ServiceCard(struct UnitData *ud)
     W16(RTL_INTRMASK, 0);
     ud->ud_IntMasked = TRUE;
     RegSync(ud);
+    WatchChipCmd(ud, "ServiceCard");
 
-    for (;;)
+    /* A bounded number of passes: an event that is raised again at once (such as "no      */
+    /* receive descriptor" while the ring stays full) must not keep the task here forever. */
+    /* Whatever is left interrupts again after the unmask below.                          */
+    for (pass = 0; pass < 8; pass++)
     {
         status = R16(RTL_INTRSTATUS);
         if (status == 0xFFFF)
             break;          /* the card does not answer */
-        status &= INTMASK;
 
-        /* Acknowledge first: an event arriving while this one is handled sets it again */
+        /* Acknowledge first: an event arriving while this one is handled sets it again. */
+        /* All bits, also the ones the driver does not handle, are recorded and cleared.  */
         if (status)
         {
             W16(RTL_INTRSTATUS, status);
@@ -2033,13 +2367,23 @@ static void ServiceCard(struct UnitData *ud)
             DIAG(DG_INTSEEN) |= status;
             DIAG(DG_LASTINTSTATUS) = status;
         }
+        status &= ud->ud_IntMask;
 
         if (status & INT_SYSERR)
+        {
+            USE_U(OpenPciBase)
+
             DIAG(DG_SYSERRORS)++;
+            DIAG(DG_LASTPCISTATUS) = pci_read_config_word(PCI_STATUS, ud->ud_PciDev);
+            DBG2("RTL8169: PCI bus error, PCI status $%04lx, CHIPCMD $%02lx",
+                 DIAG(DG_LASTPCISTATUS), R8(RTL_CHIPCMD));
+        }
         if (status & INT_LINKCHG)
         {
             DIAG(DG_LINKCHANGES)++;
             ReadLinkStatus(ud);
+            DBG1("RTL8169: link change, PHY status $%02lx", DIAG(DG_PHYSTATUS));
+            WatchChipCmd(ud, "link change");
         }
         if (status & INT_RXDESCUNAVAIL)
         {
@@ -2058,6 +2402,7 @@ static void ServiceCard(struct UnitData *ud)
         ReclaimTx(ud);
         ReceiveFrames(ud);
         StartNextWrite(ud);
+        CheckGuards(ud, -1);
         DIAG(DG_TASKSTATE) = TS_SERVICE;
 
         if (!status)
@@ -2073,7 +2418,7 @@ static void ServiceCard(struct UnitData *ud)
     if (ud->ud_Flags & UF_ONLINE)
     {
         ud->ud_IntMasked = FALSE; /* before the write, see IntCode() */
-        W16(RTL_INTRMASK, INTMASK);
+        W16(RTL_INTRMASK, ud->ud_IntMask);
         RegSync(ud);
     }
 }
@@ -2099,6 +2444,7 @@ static void MainLoop(struct UnitData *ud, struct MsgPort *port)
         if (signals & SIGBREAKF_CTRL_C)
         {
             /* The unit is going away: stop the card and hand every request back */
+            DBG("Unit task: quitting.");
             TakeOffline(ud);
             FlushQueues(ud, IOERR_ABORTED, S2WERR_GENERIC_ERROR);
             while ((req = (struct IOSana2Req *)GetMsg(port)))
@@ -2119,6 +2465,7 @@ static void MainLoop(struct UnitData *ud, struct MsgPort *port)
                     S2Online(ud, req);
                     break;
                 case S2_OFFLINE:
+                    DBG("Unit task: S2_OFFLINE.");
                     S2Offline(ud, req);
                     break;
                 case CMD_FLUSH:

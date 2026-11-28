@@ -53,15 +53,21 @@ static const char *const group_unit[] = {
 static const char *const group_requests[] = {
     "ReadsQueued", "WritesQueued", NULL };
 static const char *const group_card[] = {
-    "Interrupts", "ServiceRuns", "IntSeen", "LastIntStatus", "SysErrors", NULL };
+    "Interrupts", "ServiceRuns", "IntSeen", "LastIntStatus", "SysErrors", "LastPciStatus",
+    NULL };
 static const char *const group_rx[] = {
     "RxFrames", "RxDelivered", "RxNoReader", "LastDropType", "RxRingNext", NULL };
 static const char *const group_rxerr[] = {
-    "RxRingFull", "RxFifoOver", "RxMissed", "RxErrors", "LastRxStatus", NULL };
+    "RxRingFull", "RxFifoOver", "RxMissed", "RxErrors", "LastRxStatus", "GuardHits",
+    "LastGuardHit", "DescAddrBad", NULL };
 static const char *const group_tx[] = {
     "TxStarted", "TxDone", "TxRingFull", "TxInFlight", NULL };
 static const char *const group_txerr[] = {
     "TxErrors", NULL };
+static const char *const group_regs[] = {
+    "XFlags", "PciCmdStatus", "ChipCmd", "IntrStatus", "IntrMask", "TxConfig", "RxConfig",
+    "CPlusCmd", "TxDescAddr", "RxDescAddr", "TxDescTail", "TxTailOpts2", "TxTailAddr",
+    "TxTailAddrHi", "RxDescNext", NULL };
 
 /* Groups that only a driver built with an option fills in; the record named in 'present'
  * is non-zero when it was. */
@@ -79,6 +85,7 @@ static const struct
     { "Receive errors",           group_rxerr,    NULL, NULL },
     { "Transmit",                 group_tx,       NULL, NULL },
     { "Transmit errors",          group_txerr,    NULL, NULL },
+    { "Card registers",           group_regs,     NULL, NULL },
 };
 
 /* Index of a named record, -1 if the driver does not supply it */

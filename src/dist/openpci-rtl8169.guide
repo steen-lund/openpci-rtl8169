@@ -191,6 +191,7 @@
     IntSeen       every interrupt status bit seen so far
     LastIntStatus the last interrupt status
     SysErrors     PCI bus errors reported by the card
+    LastPciStatus the card's PCI status word at the last one
 
   Receive
 
@@ -210,6 +211,12 @@
     RxErrors      frames the card marked bad (CRC error, too short or
                   too long)
     LastRxStatus  the status of the last one
+    GuardHits     times the card wrote where no frame should be (a
+                  fault: the serial output says where)
+    LastGuardHit  where the last one was, as offset in the driver's
+                  DMA memory
+    DescAddrBad   receive descriptors the card gave back with a changed
+                  buffer address (a fault)
 
   Transmit
 
@@ -221,6 +228,24 @@
   Transmit errors
 
     TxErrors      transmit errors reported by the card
+
+  Card registers
+
+  Read from the card when s2stat runs, for diagnosing the driver: the
+  PCI command and status words, the card's command, interrupt and
+  configuration registers, the ring addresses the card was given, and
+  the first word of the oldest transmit descriptor in use and of the
+  next receive descriptor. XFlags shows the experiment flags, set with
+
+      SetEnv openpci-rtl8169.flags <n>
+
+  and read when the network starts: 1 no PCI read multiple commands,
+  2 short PCI bursts, 4 descriptors in big-endian byte order, 8 no
+  restart of the link negotiation, 16 transmit only (receive off), 32
+  receive on but without receive buffers, 64 search memory for a lost
+  card write when s2stat runs (output on the serial port), 128 flush
+  the CPU caches around DMA memory even if it is cache-inhibited. Add
+  them up to combine them. Leave it unset in normal use.
 
 @endnode
 
