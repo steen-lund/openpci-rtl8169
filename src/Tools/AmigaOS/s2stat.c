@@ -1,24 +1,28 @@
 /* s2stat - print the diagnostic counters of openpci-rtl8169.device
  *
- * Usage: s2stat [unit]
+ * Usage: s2stat [UNIT <n>] [SER]
  *
  * Opens the device non-exclusively next to the TCP/IP stack and issues
  * S2_GETSPECIALSTATS. The driver answers this in the caller's context, so it
- * works even when the driver's unit task is stuck.
+ * works even when the driver's unit task is stuck. SER also sends the output
+ * to the serial port (through exec's debug output, like the driver's own).
  *
  * Copyright (c) 2026 Steen Lund
  * SPDX-License-Identifier: MIT (see LICENSE)
  */
 
+#include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <exec/types.h>
 #include <exec/io.h>
 #include <exec/ports.h>
 #include <devices/sana2.h>
 #include <utility/tagitem.h>
+#include <dos/rdargs.h>
 #include <proto/exec.h>
+#include <proto/dos.h>
+#include <clib/debug_protos.h>
 
 #define MAX_RECORDS 64
 
@@ -44,12 +48,27 @@ static struct
 } stats;
 
 static UBYTE printed[MAX_RECORDS];
+static BOOL to_serial;
+
+/* printf() to the Shell, and with SER to the serial port too */
+static void out(const char *fmt, ...)
+{
+    char line[160];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    fputs(line, stdout);
+    if (to_serial)
+        KPutStr((CONST_STRPTR)line);
+}
 
 /* The counters by group, in the order they are printed. Looked up by name, so the driver
  * may report them in any order; anything not listed here is printed under "Other". */
 static const char *const group_unit[] = {
-    "TaskState", "TaskPri", "MMUInhibit", "DmaUncached", "ChipVersion", "PhyStatus",
-    "LinkChanges", NULL };
+    "TaskState", "TaskPri", "MMUInhibit", "DmaUncached", "DmaAddr", "DmaPciAddr",
+    "ChipVersion", "PhyStatus", "LinkChanges", NULL };
 static const char *const group_requests[] = {
     "ReadsQueued", "WritesQueued", NULL };
 static const char *const group_card[] = {
@@ -68,6 +87,8 @@ static const char *const group_regs[] = {
     "XFlags", "PciCmdStatus", "ChipCmd", "IntrStatus", "IntrMask", "TxConfig", "RxConfig",
     "CPlusCmd", "TxDescAddr", "RxDescAddr", "TxDescTail", "TxTailOpts2", "TxTailAddr",
     "TxTailAddrHi", "RxDescNext", NULL };
+static const char *const group_dmatest[] = {
+    "PatternRuns", "PatternAddr", "WriteBacks", "BridgeReg0", "BridgeReg10", NULL };
 
 /* Groups that only a driver built with an option fills in; the record named in 'present'
  * is non-zero when it was. */
@@ -86,6 +107,7 @@ static const struct
     { "Transmit",                 group_tx,       NULL, NULL },
     { "Transmit errors",          group_txerr,    NULL, NULL },
     { "Card registers",           group_regs,     NULL, NULL },
+    { "DMA tests",                group_dmatest,  NULL, NULL },
 };
 
 /* Index of a named record, -1 if the driver does not supply it */
@@ -115,10 +137,11 @@ static void print_record(ULONG i)
     ULONG value = stats.records[i].Count;
 
     printed[i] = 1;
-    printf("  %-14s %10lu  $%08lx", name, (unsigned long)value, (unsigned long)value);
     if (!strcmp(name, "TaskState") && value < sizeof(task_states) / sizeof(task_states[0]))
-        printf("  (%s)", task_states[value]);
-    printf("\n");
+        out("  %-14s %10lu  $%08lx  (%s)\n", name, (unsigned long)value, (unsigned long)value,
+            task_states[value]);
+    else
+        out("  %-14s %10lu  $%08lx\n", name, (unsigned long)value, (unsigned long)value);
 }
 
 static void print_stats(void)
@@ -140,18 +163,18 @@ static void print_stats(void)
                 if (r >= 0)
                     printed[r] = 1;
             }
-            printf("%s: %s\n\n", groups[g].title, groups[g].absent);
+            out("%s: %s\n\n", groups[g].title, groups[g].absent);
             continue;
         }
 
-        printf("%s\n", groups[g].title);
+        out("%s\n", groups[g].title);
         for (n = groups[g].names; *n; n++)
         {
             LONG r = find_record(*n);
             if (r >= 0)
                 print_record((ULONG)r);
         }
-        printf("\n");
+        out("\n");
     }
 
     for (i = 0; i < stats.header.RecordCountSupplied; i++)
@@ -159,15 +182,16 @@ static void print_stats(void)
         if (!printed[i])
         {
             if (!other)
-                printf("Other\n");
+                out("Other\n");
             other = TRUE;
             print_record(i);
         }
     }
 }
 
-int main(int argc, char **argv)
+int main(void)
 {
+    static const char template[] = "UNIT/N,SER/S";
     static const char *const names[] = {
         "openpci-rtl8169.device",
         "Networks/openpci-rtl8169.device",
@@ -176,9 +200,21 @@ int main(int argc, char **argv)
     struct TagItem tags[3];
     struct MsgPort *port;
     struct IOSana2Req *req;
-    LONG unit = (argc > 1) ? atol(argv[1]) : 0;
+    LONG args[2] = { 0, 0 };
+    struct RDArgs *rda;
+    LONG unit = 0;
     ULONG i;
     int opened = 0, rc = 10;
+
+    if (!(rda = ReadArgs((STRPTR)template, args, NULL)))
+    {
+        PrintFault(IoErr(), (STRPTR)"s2stat");
+        return 10;
+    }
+    if (args[0])
+        unit = *(LONG *)args[0];
+    to_serial = args[1] != 0;
+    FreeArgs(rda);
 
     tags[0].ti_Tag = S2_CopyToBuff;
     tags[0].ti_Data = (ULONG)dummy_copy;
@@ -187,6 +223,8 @@ int main(int argc, char **argv)
     tags[2].ti_Tag = TAG_END;
     tags[2].ti_Data = 0;
 
+    if (to_serial)
+        out("s2stat: openpci-rtl8169.device unit %ld\n\n", (long)unit);
     if (!(port = CreateMsgPort()))
         return 20;
 
@@ -211,13 +249,13 @@ int main(int argc, char **argv)
                 rc = 0;
             }
             else
-                printf("S2_GETSPECIALSTATS failed: error %ld, wire error %lu\n",
+                out("S2_GETSPECIALSTATS failed: error %ld, wire error %lu\n",
                        (long)req->ios2_Req.io_Error, (unsigned long)req->ios2_WireError);
 
             CloseDevice((struct IORequest *)req);
         }
         else
-            printf("Cannot open openpci-rtl8169.device unit %ld\n", (long)unit);
+            out("Cannot open openpci-rtl8169.device unit %ld\n", (long)unit);
 
         DeleteIORequest((struct IORequest *)req);
     }

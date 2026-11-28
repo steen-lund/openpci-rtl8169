@@ -124,7 +124,7 @@ $(AMIGA_BIN)/$(CLIENT_TARGET): $(CLIENT_OBJS) $(CONFIG_STAMP) $(THIS_MAKEFILE)
 
 $(AMIGA_BIN)/$(STAT_TARGET): $(STAT_OBJS) $(CONFIG_STAMP) $(THIS_MAKEFILE)
 	@mkdir -p $(dir $@)
-	$(CC) $(TOOL_CFLAGS) $(TOOL_LDFLAGS) -o $@ $(STAT_OBJS) -lm
+	$(CC) $(TOOL_CFLAGS) $(TOOL_LDFLAGS) -o $@ $(STAT_OBJS) -lm -ldebug
 
 # Distribution layout, shared by the floppy image and the LhA archive: the installer, guide,
 # readme and license at the root, the driver in Devs/Networks and the tools in C, like the

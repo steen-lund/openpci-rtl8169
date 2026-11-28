@@ -157,11 +157,16 @@
 
   s2stat - the driver's diagnostic counters
 
-  Usage:   s2stat [unit]
+  Usage:   s2stat [UNIT <n>] [SER]
 
-  s2stat prints the driver's counters for a unit (default 0). It works
-  while the TCP/IP stack has the unit open, and even if the driver's
-  unit task hangs. Run it twice a few seconds apart and compare.
+      UNIT   the unit to look at, default 0
+      SER    print to the serial port as well as to the Shell
+
+  s2stat prints the driver's counters for a unit. It works while the
+  TCP/IP stack has the unit open, and even if the driver's unit task
+  hangs. Run it twice a few seconds apart and compare. With SER the
+  output also goes to the serial port, where the driver's debug version
+  prints its messages, so one terminal program captures both.
 
   Each line shows a counter's name, its value in decimal and in hex.
 
@@ -174,6 +179,8 @@
                   cache-inhibited (no cache flushes needed for them)
     DmaUncached   the same for the DMA memory of the descriptor rings
                   and frame buffers
+    DmaAddr       where that DMA memory starts
+    DmaPciAddr    the address the card is given for it
     ChipVersion   the chip version bits from the card
     PhyStatus     link state: $02 link, $04 10 Mbit/s, $08 100 Mbit/s,
                   $10 1000 Mbit/s, $01 full duplex
@@ -244,8 +251,62 @@
   restart of the link negotiation, 16 transmit only (receive off), 32
   receive on but without receive buffers, 64 search memory for a lost
   card write when s2stat runs (output on the serial port), 128 flush
-  the CPU caches around DMA memory even if it is cache-inhibited. Add
-  them up to combine them. Leave it unset in normal use.
+  the CPU caches around DMA memory even if it is cache-inhibited, 256
+  one receive buffer only, 512 rings and buffers in graphics card
+  memory, 1024 read the G-Rex bridge registers when s2stat runs. Add
+  them up to combine them. Leave it unset in normal use. See
+  @{"DMA tests" link DmaTests} for 64, 256, 512 and 1024.
+
+  DMA tests
+
+  Filled in when the flags 64 or 1024 are set, see
+  @{"DMA tests" link DmaTests}.
+
+    PatternRuns   places in memory holding the test pattern
+    PatternAddr   the address of the first
+    WriteBacks    places holding the transmit write-back
+    BridgeReg0    the G-Rex bridge register at $FFFE0000
+    BridgeReg10   the one at $FFFE0010 ($FFFFFFFF: not read)
+
+@endnode
+
+@node DmaTests "DMA tests"
+
+  DMA tests
+
+  For finding out where the card's writes to memory go on a bridge
+  where receiving does not work. They print on the serial port, so run
+  s2stat with SER and capture the serial output. Set the flags, then
+  restart the network.
+
+  Where does a received frame go? (flags 320 = 256 + 64)
+
+  The card gets one receive buffer and accepts only frames sent to its
+  own address, so it writes exactly one frame. Give the Amiga a fixed
+  IP address in the interface file (no DHCP), and on another computer
+  in the same network enter the card's address for it and send one
+  ping with a pattern, for example on a Mac:
+
+      sudo arp -s 192.168.1.250 00:11:22:33:44:55
+      ping -c 1 -s 1000 -p a55a1234 192.168.1.250
+
+  using the Amiga's IP address and the card's station address. Then
+  run "s2stat SER". It searches all memory for the pattern and prints
+  each place it is found, and how far that is from receive buffer 0,
+  where the frame belongs.
+
+  Graphics card memory (flags 512, or 528 = 512 + 16)
+
+  The rings and buffers are put in graphics card memory, on the PCI bus,
+  instead of the memory openpci gives. If frames are sent and received
+  there, the card's writes work and only those to Amiga memory are
+  lost. With 528 receive is off: TxDone should count. This is a test
+  only: the memory comes from a P96 bitmap that P96 might move.
+
+  Bridge registers (flag 1024)
+
+  s2stat reads two registers of the G-Rex bridge, if mmu.library shows
+  them mapped cache-inhibited.
 
 @endnode
 

@@ -36,6 +36,9 @@
 #include <proto/mmu.h>
 #include <mmu/context.h>
 
+/* Picasso96API.library, only for the XF_VRAM test, see AllocVram() */
+#include <proto/Picasso96.h>
+
 /* Descriptor rings. Sizes must be powers of two. Every descriptor has its own buffer of    */
 /* BUF_SIZE bytes, all in one block of DMA memory from openpci (see AllocRings()).          */
 #define RX_RING     32
@@ -74,6 +77,21 @@ _Static_assert(BUF_SIZE - GUARD_TAIL >= ETHER_MAX_FRAME + ETHER_CRC_LEN, "guard 
                                 /* that did not arrive, see ScanForWriteBack() (DMA test)        */
 #define XF_FORCESYNC    0x80    /* flush the data cache around DMA memory even if mmu.library    */
                                 /* reports it cache-inhibited                                     */
+#define XF_ONERX        0x100   /* give the card a single receive descriptor and accept only     */
+                                /* frames to our own address: it writes one frame, which the     */
+                                /* driver leaves alone for XF_SCAN to search for (DMA test)       */
+#define XF_VRAM         0x200   /* rings and buffers in graphics card memory, from a P96 bitmap,  */
+                                /* instead of openpci's DMA memory (DMA test), see AllocVram()    */
+#define XF_BRIDGEREG    0x400   /* S2_GETSPECIALSTATS reads the G-Rex bridge registers at         */
+                                /* GREX_BRIDGE (from NetBSD's p5pbreg.h, meaning unknown)         */
+
+/* XF_SCAN looks for this in received frames: 4 bytes, repeated, as "ping -p a55a1234" sends */
+#define SCAN_PATTERN    0xA55A1234
+#define SCAN_MINRUN     8       /* longwords in a row that make a match */
+
+/* G-Rex bridge registers, from NetBSD (sys/arch/amiga/pci/p5pbreg.h): 0 is said to hold a */
+/* big-endian mode bit (0x02), 0x10 perhaps an interrupt enable. Only read, never written.  */
+#define GREX_BRIDGE     0xFFFE0000
 
 /* Interrupts the driver handles */
 #define INTMASK     (INT_SYSERR | INT_LINKCHG | INT_RXDESCUNAVAIL | INT_RXFIFOOVER | \
@@ -137,6 +155,7 @@ _Static_assert(MAX_UNITS <= 10, "unit names have room for one digit");
 #define INIT_DBG(a) KPrintF(a "\n")
 #define INIT_DBG1(a, b) KPrintF(a "\n", (LONG)(b))
 #define INIT_DBG2(a, b, c) KPrintF(a "\n", (LONG)(b), (LONG)(c))
+#define INIT_DBG3(a, b, c, d) KPrintF(a "\n", (LONG)(b), (LONG)(c), (LONG)(d))
 
 ///
 /// register and descriptor access
@@ -179,6 +198,8 @@ enum
     DG_TASKPRI,       /* priority of the unit task */
     DG_MMUINHIBIT,    /* 1 if mmu.library reports the card registers mapped cache-inhibited */
     DG_DMAUNCACHED,   /* 1 if mmu.library reports the DMA memory cache-inhibited */
+    DG_DMAADDR,       /* logical address of the receive ring, the start of the DMA memory */
+    DG_DMAPCIADDR,    /* its PCI address, as the card is given it */
     DG_CHIPVERSION,   /* chip version bits of TXCONFIG */
     DG_PHYSTATUS,     /* PHY status register when last read: link, speed, duplex */
     DG_LINKCHANGES,   /* link change interrupts */
@@ -237,6 +258,13 @@ enum
     DG_TXTAILADDR,    /* ... its addr_lo */
     DG_TXTAILADDRHI,  /* ... its addr_hi */
     DG_RXDESCNEXT,    /* opts1 of the next receive descriptor, as stored in memory */
+
+    /* DMA tests */
+    DG_PATTERNRUNS,   /* XF_SCAN: places in RAM holding SCAN_PATTERN, see ScanMemory() */
+    DG_PATTERNADDR,   /* ... the address of the first */
+    DG_WRITEBACKS,    /* XF_SCAN: places holding the transmit write-back that did not arrive */
+    DG_BRIDGEREG0,    /* XF_BRIDGEREG: the longword at GREX_BRIDGE, see ReadBridgeRegs() */
+    DG_BRIDGEREG10,   /* ... and at GREX_BRIDGE + $10 */
     DG_COUNT
 };
 
@@ -253,6 +281,8 @@ static const char *const DiagNames[DG_COUNT] =
     [DG_TASKPRI] = "TaskPri",
     [DG_MMUINHIBIT] = "MMUInhibit",
     [DG_DMAUNCACHED] = "DmaUncached",
+    [DG_DMAADDR] = "DmaAddr",
+    [DG_DMAPCIADDR] = "DmaPciAddr",
     [DG_CHIPVERSION] = "ChipVersion",
     [DG_PHYSTATUS] = "PhyStatus",
     [DG_LINKCHANGES] = "LinkChanges",
@@ -297,6 +327,11 @@ static const char *const DiagNames[DG_COUNT] =
     [DG_TXTAILADDR] = "TxTailAddr",
     [DG_TXTAILADDRHI] = "TxTailAddrHi",
     [DG_RXDESCNEXT] = "RxDescNext",
+    [DG_PATTERNRUNS] = "PatternRuns",
+    [DG_PATTERNADDR] = "PatternAddr",
+    [DG_WRITEBACKS] = "WriteBacks",
+    [DG_BRIDGEREG0] = "BridgeReg0",
+    [DG_BRIDGEREG10] = "BridgeReg10",
 };
 
 #define DIAG(n) (ud->ud_Diag[n])
@@ -343,6 +378,8 @@ struct UnitData
     struct MinList ud_TxQueue;
     struct SignalSemaphore ud_TxSem;
     struct pci_dev *ud_PciDev;
+    struct Library *ud_P96Base;      /* XF_VRAM only, see AllocVram() */
+    struct BitMap *ud_VramBitMap;    /* XF_VRAM only: the bitmap holding the DMA memory */
 
     /* DMA memory, see AllocRings(). Logical addresses for the CPU, PCI addresses for the card */
     APTR ud_DmaMem;
@@ -375,7 +412,7 @@ struct UnitData
     UBYTE ud_IntMasked;       /* card interrupts masked by us; only decides IntCode()'s return value */
     UBYTE ud_RegsUncached;    /* registers mapped cache-inhibited: no cache flushes for them */
     UBYTE ud_DmaUncached;     /* DMA memory cache-inhibited: no cache flushes for it */
-    UBYTE ud_XFlags;          /* experiment flags, XF_* */
+    UWORD ud_XFlags;          /* experiment flags, XF_* */
     UBYTE ud_ChipCmdReported; /* WatchChipCmd() has reported */
 };
 
@@ -1185,6 +1222,42 @@ static ULONG PciAddress(struct UnitData *ud, APTR logical, ULONG len)
 /* PCI bus. Layout: receive ring, transmit ring (both 256-byte aligned), then the buffers.   */
 /* Each part's PCI address is looked up once here, see PciAddress().                        */
 
+/* DMA test (XF_VRAM): takes the DMA memory from graphics card memory, which is on the PCI */
+/* bus, as a P96 bitmap. It is locked only to learn its address: P96 blocks drawing on the */
+/* board while a bitmap is locked. P96 could move the bitmap out of graphics memory later  */
+/* if that ran short, so this is for testing only.                                         */
+
+static BOOL AllocVram(struct UnitData *ud)
+{
+    USE_U(SysBase)
+    struct Library *P96Base;
+    struct RenderInfo ri;
+    ULONG rows = (DMA_SIZE + 1023) / 1024, onboard;
+    LONG lock;
+
+    if (!(P96Base = ud->ud_P96Base = OpenLibrary(P96NAME, 2)))
+    {
+        INIT_DBG("RTL8169: VRAM test: no " P96NAME);
+        return FALSE;
+    }
+    if (!(ud->ud_VramBitMap = p96AllocBitMap(1024, rows, 8, BMF_DISPLAYABLE, NULL, RGBFB_CLUT)))
+    {
+        INIT_DBG("RTL8169: VRAM test: no bitmap");
+        return FALSE;
+    }
+    ri.Memory = NULL;
+    ri.BytesPerRow = 0;
+    lock = p96LockBitMap(ud->ud_VramBitMap, (UBYTE *)&ri, sizeof(ri));
+    onboard = p96GetBitMapAttr(ud->ud_VramBitMap, P96BMA_ISONBOARD);
+    p96UnlockBitMap(ud->ud_VramBitMap, lock);
+    INIT_DBG3("RTL8169: VRAM test: bitmap memory at $%08lx, %ld bytes per row, on board %ld",
+              ri.Memory, (LONG)ri.BytesPerRow, onboard);
+    if (!onboard || !ri.Memory || (ULONG)ri.BytesPerRow < 1024)
+        return FALSE;
+    ud->ud_DmaMem = ri.Memory;
+    return TRUE;
+}
+
 static BOOL AllocRings(struct UnitData *ud)
 {
     USE_U(SysBase)
@@ -1194,9 +1267,14 @@ static BOOL AllocRings(struct UnitData *ud)
     WORD i;
 
     /* Cache-inhibited memory saves the cache flushes; take cacheable memory if that fails */
-    ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI | MEM_NONCACHEABLE);
-    if (!ud->ud_DmaMem)
-        ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI);
+    if (ud->ud_XFlags & XF_VRAM)
+        AllocVram(ud);
+    else
+    {
+        ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI | MEM_NONCACHEABLE);
+        if (!ud->ud_DmaMem)
+            ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI);
+    }
     if (!ud->ud_DmaMem)
     {
         INIT_DBG1("RTL8169: no DMA memory (%ld bytes)", DMA_SIZE);
@@ -1245,6 +1323,8 @@ static BOOL AllocRings(struct UnitData *ud)
     ud->ud_DmaUncached = is_cache_inhibited(ud, (ULONG)ud->ud_DmaMem, DMA_SIZE) &&
                          !(ud->ud_XFlags & XF_FORCESYNC);
     DIAG(DG_DMAUNCACHED) = ud->ud_DmaUncached;
+    DIAG(DG_DMAADDR) = (ULONG)ud->ud_RxRing;
+    DIAG(DG_DMAPCIADDR) = ud->ud_RxRingPhys;
     INIT_DBG2("RTL8169: DMA memory at $%08lx, PCI address $%08lx", ud->ud_RxRing, ud->ud_RxRingPhys);
     INIT_DBG1("RTL8169: DMA memory cache-inhibited: %ld", (LONG)ud->ud_DmaUncached);
     return TRUE;
@@ -1257,7 +1337,19 @@ static void FreeRings(struct UnitData *ud)
 {
     USE_U(OpenPciBase)
 
-    if (ud->ud_DmaMem)
+    if (ud->ud_P96Base)
+    {
+        USE_U(SysBase)
+        struct Library *P96Base = ud->ud_P96Base;
+
+        if (ud->ud_VramBitMap)
+            p96FreeBitMap(ud->ud_VramBitMap);
+        CloseLibrary(P96Base);
+        ud->ud_VramBitMap = NULL;
+        ud->ud_P96Base = NULL;
+        ud->ud_DmaMem = NULL;
+    }
+    else if (ud->ud_DmaMem)
     {
         ReleaseDMAMemoryForBoard(ud->ud_PciDev, ud->ud_DmaMem, DMA_SIZE);
         ud->ud_DmaMem = NULL;
@@ -1281,8 +1373,11 @@ static void InitRings(struct UnitData *ud)
         d->opts2 = 0;
         d->addr_lo = DESC32(ud->ud_RxBufPhys[i]);
         d->addr_hi = 0;
-        d->opts1 = DESC32(((ud->ud_XFlags & XF_RXNODESC) ? 0 : DESC_OWN) |
-                          (i == RX_RING - 1 ? DESC_RINGEND : 0) | BUF_SIZE);
+        if (ud->ud_XFlags & XF_ONERX)   /* a ring of one descriptor */
+            d->opts1 = DESC32(i == 0 ? DESC_OWN | DESC_RINGEND | BUF_SIZE : BUF_SIZE);
+        else
+            d->opts1 = DESC32(((ud->ud_XFlags & XF_RXNODESC) ? 0 : DESC_OWN) |
+                              (i == RX_RING - 1 ? DESC_RINGEND : 0) | BUF_SIZE);
     }
     for (i = 0; i < TX_RING; i++)
     {
@@ -1570,9 +1665,12 @@ static BOOL GoOnline(struct UnitData *ud)
     burst = (ud->ud_XFlags & XF_SMALLBURST) ? 4 : TX_DMA_BURST;
     W32(RTL_TXCONFIG, (3UL << TXCFG_IFG_SHIFT) | (burst << TXCFG_DMA_SHIFT));
     burst = (ud->ud_XFlags & XF_SMALLBURST) ? 4 : RX_DMA_BURST;
-    W32(RTL_RXCONFIG, (7UL << RXCFG_FIFO_SHIFT) | (burst << RXCFG_DMA_SHIFT) |
-                      RXCFG_ACCEPT_BCAST | RXCFG_ACCEPT_MCAST | RXCFG_ACCEPT_MYPHYS |
-                      ((ud->ud_Flags & UF_PROMISCUOUS) ? RXCFG_ACCEPT_ALLPHYS : 0));
+    if (ud->ud_XFlags & XF_ONERX)       /* only frames sent to us, so the test frame gets in */
+        W32(RTL_RXCONFIG, (7UL << RXCFG_FIFO_SHIFT) | (burst << RXCFG_DMA_SHIFT) | RXCFG_ACCEPT_MYPHYS);
+    else
+        W32(RTL_RXCONFIG, (7UL << RXCFG_FIFO_SHIFT) | (burst << RXCFG_DMA_SHIFT) |
+                          RXCFG_ACCEPT_BCAST | RXCFG_ACCEPT_MCAST | RXCFG_ACCEPT_MYPHYS |
+                          ((ud->ud_Flags & UF_PROMISCUOUS) ? RXCFG_ACCEPT_ALLPHYS : 0));
     W32(RTL_MAR0, 0xFFFFFFFF);                      /* all multicast frames */
     W32(RTL_MAR4, 0xFFFFFFFF);
     W32(RTL_RXMISSED, 0);
@@ -1583,8 +1681,9 @@ static BOOL GoOnline(struct UnitData *ud)
     W16(RTL_INTRSTATUS, 0xFFFF);
     RegSync(ud);
     WatchChipCmd(ud, "GoOnline after clearing INTRSTATUS");
-    /* DMA test without receive descriptors: "no descriptor" would be raised for every frame */
-    ud->ud_IntMask = (ud->ud_XFlags & XF_RXNODESC) ?
+    /* DMA tests with no or one receive descriptor: "no descriptor" would be raised for     */
+    /* every frame, and the frame of XF_ONERX is left for XF_SCAN                           */
+    ud->ud_IntMask = (ud->ud_XFlags & (XF_RXNODESC | XF_ONERX)) ?
                      INTMASK & ~(INT_RXDESCUNAVAIL | INT_RXOK | INT_RXERR | INT_RXFIFOOVER) : INTMASK;
     ud->ud_IntMasked = FALSE;
     W16(RTL_INTRMASK, ud->ud_IntMask);
@@ -1658,7 +1757,7 @@ static struct UnitData *InitializeUnit(struct DevData *dd, LONG unit)
             ud->ud_XFlags = value;
         DIAG(DG_XFLAGS) = ud->ud_XFlags;
         if (ud->ud_XFlags)
-            INIT_DBG1("RTL8169: experiment flags $%02lx", (LONG)ud->ud_XFlags);
+            INIT_DBG1("RTL8169: experiment flags $%04lx", (LONG)ud->ud_XFlags);
     }
 
     if (FindHardware(dd, ud, unit))
@@ -1786,38 +1885,81 @@ static void S2GetGlobalStats(struct UnitData *ud, struct IOSana2Req *req)
 }
 
 ///
-/// ScanForWriteBack()
+/// ScanMemory()
 
-/* DMA test (XF_SCAN): the card has sent the frame of the oldest transmit descriptor in    */
-/* use, so it has written the descriptor's first word back with the owner bit cleared. If  */
-/* that did not arrive in the descriptor, search all RAM exec knows for the value, as      */
-/* stored and with its bytes reversed, and print where it is found on serial: the          */
-/* difference to the descriptor's address shows where the bridge sends the card's writes.  */
-/* Runs in the caller's (s2stat's) context and takes a few seconds.                         */
+/* DMA tests (XF_SCAN), run in the caller's (s2stat's) context; they take a few seconds and */
+/* print on serial. They search all RAM exec knows (plus the DMA memory, if it is graphics  */
+/* memory) for writes of the card that did not arrive where they should:                    */
+/*                                                                                           */
+/* - SCAN_PATTERN in a received frame (XF_ONERX, "ping -p a55a1234"): any run of at least    */
+/*   SCAN_MINRUN longwords holding it, in either byte order and any phase. Found in receive  */
+/*   buffer 0, the frame arrived; elsewhere, the distance shows where the card's writes go.  */
+/* - The write-back of the oldest transmit descriptor in use, if it did not arrive: its      */
+/*   first word with the owner bit cleared, as stored and with its bytes reversed.          */
 
-static void ScanForWriteBack(struct UnitData *ud)
+static BOOL IsPattern(ULONG v)
+{
+    ULONG p = SCAN_PATTERN, r = le32(SCAN_PATTERN);
+    WORD k;
+
+    for (k = 0; k < 4; k++)
+    {
+        if (v == p || v == r)
+            return TRUE;
+        p = (p << 8) | (p >> 24);
+        r = (r << 8) | (r >> 24);
+    }
+    return FALSE;
+}
+
+static void ReportPattern(struct UnitData *ud, ULONG value, ULONG start, ULONG longs)
+{
+    ULONG buf = (ULONG)ud->ud_RxBuf[0];
+
+    if (++DIAG(DG_PATTERNRUNS) == 1)
+        DIAG(DG_PATTERNADDR) = start;
+    if (DIAG(DG_PATTERNRUNS) <= 16)
+        KPrintF("RTL8169: scan: pattern $%08lx, %ld bytes at $%08lx (receive buffer 0 %s $%08lx)%s\n",
+                value, longs * 4, start, (LONG)(start >= buf ? "+" : "-"),
+                start >= buf ? start - buf : buf - start,
+                (LONG)(start >= buf && start < buf + BUF_SIZE ? ": received correctly" : ""));
+}
+
+static void ScanMemory(struct UnitData *ud)
 {
     struct ExecBase *SysBase = (struct ExecBase *)ud->ud_SysBase;
-    struct RtlDesc *d = &ud->ud_TxRing[ud->ud_TxTail];
-    ULONG lower[16], upper[16];
-    ULONG stored, expect, mask, swapped, swmask;
-    WORD regions = 0, r, found = 0;
+    struct RtlDesc *d = ud->ud_TxCount ? &ud->ud_TxRing[ud->ud_TxTail] : NULL;
+    ULONG lower[17], upper[17];
+    ULONG stored = 0, expect = 0, mask = 0, swapped = 0, swmask = 0;
+    WORD regions = 0, r;
     struct MemHeader *mh;
 
-    DmaSync(ud, d, sizeof(struct RtlDesc));
-    stored = d->opts1;
-    if (!(DESC32(stored) & DESC_OWN))
-    {
-        KPrintF("RTL8169: scan: descriptor $%08lx was written back ($%08lx), nothing to search\n",
-                (ULONG)d, stored);
-        return;
-    }
+    DIAG(DG_PATTERNRUNS) = DIAG(DG_PATTERNADDR) = DIAG(DG_WRITEBACKS) = 0;
 
-    /* Length, first/last fragment and owner bits must match; the card may add status bits */
-    expect = DESC32(DESC32(stored) & ~DESC_OWN);
-    mask = DESC32(TXS_LEN_MASK | DESC_OWN | DESC_FS | DESC_LS);
-    swapped = le32(expect);
-    swmask = le32(mask);
+    DmaSync(ud, ud->ud_RxRing, sizeof(struct RtlDesc));
+    KPrintF("RTL8169: scan: receive descriptor 0 at $%08lx holds $%08lx, buffer 0 at $%08lx\n",
+            (ULONG)ud->ud_RxRing, ud->ud_RxRing[0].opts1, (ULONG)ud->ud_RxBuf[0]);
+
+    if (d)
+    {
+        DmaSync(ud, d, sizeof(struct RtlDesc));
+        stored = d->opts1;
+        if (DESC32(stored) & DESC_OWN)
+        {
+            /* Length, first/last fragment and owner bits must match; the card may add status */
+            expect = DESC32(DESC32(stored) & ~DESC_OWN);
+            mask = DESC32(TXS_LEN_MASK | DESC_OWN | DESC_FS | DESC_LS);
+            swapped = le32(expect);
+            swmask = le32(mask);
+            KPrintF("RTL8169: scan: transmit descriptor at $%08lx holds $%08lx, looking for $%08lx (mask $%08lx)\n",
+                    (ULONG)d, stored, expect, mask);
+        }
+        else
+        {
+            KPrintF("RTL8169: scan: transmit descriptor $%08lx was written back ($%08lx)\n", (ULONG)d, stored);
+            d = NULL;
+        }
+    }
 
     Forbid();
     for (mh = (struct MemHeader *)SysBase->MemList.lh_Head;
@@ -1829,29 +1971,84 @@ static void ScanForWriteBack(struct UnitData *ud)
         regions++;
     }
     Permit();
+    if (ud->ud_VramBitMap)      /* graphics memory is not in the list */
+    {
+        lower[regions] = (ULONG)ud->ud_DmaMem;
+        upper[regions] = (ULONG)ud->ud_DmaMem + DMA_SIZE - DMA_GUARD;
+        regions++;
+    }
 
-    KPrintF("RTL8169: scan: descriptor at $%08lx holds $%08lx, looking for $%08lx (mask $%08lx) in %ld regions\n",
-            (ULONG)d, stored, expect, mask, (LONG)regions);
+    KPrintF("RTL8169: scan: looking for pattern $%08lx in %ld regions\n", (ULONG)SCAN_PATTERN, (LONG)regions);
     for (r = 0; r < regions; r++)
     {
         volatile ULONG *a;
+        ULONG prev = 0, run = 0, start = lower[r];
 
         KPrintF("RTL8169: scan: $%08lx-$%08lx\n", lower[r], upper[r]);
         for (a = (volatile ULONG *)lower[r]; (ULONG)a < upper[r]; a++)
         {
             ULONG v = *a;
 
-            if ((v & mask) == (expect & mask) || (v & swmask) == (swapped & swmask))
+            if (d && ((v & mask) == (expect & mask) || (v & swmask) == (swapped & swmask)))
             {
-                if (++found <= 16)
-                    KPrintF("RTL8169: scan: $%08lx at $%08lx (descriptor %s $%08lx)%s\n",
+                if (++DIAG(DG_WRITEBACKS) <= 16)
+                    KPrintF("RTL8169: scan: write-back $%08lx at $%08lx (descriptor %s $%08lx)%s\n",
                             v, (ULONG)a, (LONG)((ULONG)a >= (ULONG)d ? "+" : "-"),
                             (ULONG)a >= (ULONG)d ? (ULONG)a - (ULONG)d : (ULONG)d - (ULONG)a,
                             (LONG)((v & mask) == (expect & mask) ? "" : " bytes reversed"));
             }
+            if (v == prev)
+                run++;
+            else
+            {
+                if (run >= SCAN_MINRUN && IsPattern(prev))
+                    ReportPattern(ud, prev, start, run);
+                prev = v;
+                run = 1;
+                start = (ULONG)a;
+            }
         }
+        if (run >= SCAN_MINRUN && IsPattern(prev))
+            ReportPattern(ud, prev, start, run);
     }
-    KPrintF("RTL8169: scan: %ld matches\n", (LONG)found);
+    KPrintF("RTL8169: scan: %ld pattern runs, %ld write-backs\n", DIAG(DG_PATTERNRUNS), DIAG(DG_WRITEBACKS));
+}
+
+///
+/// ReadBridgeRegs()
+
+/* DMA test (XF_BRIDGEREG): reads two longwords of the G-Rex bridge, which NetBSD names but */
+/* does not use. Only if mmu.library shows the page mapped and cache-inhibited, so that the */
+/* read cannot fault or be served from the cache. $FFFFFFFF means not read.                 */
+
+static void ReadBridgeRegs(struct UnitData *ud)
+{
+    USE_U(OpenPciBase)
+    struct Library *MMUBase = ud->ud_MMUBase;
+    struct TagItem notags[1] = {{TAG_DONE, 0}};
+    ULONG props;
+
+    DIAG(DG_BRIDGEREG0) = DIAG(DG_BRIDGEREG10) = 0xFFFFFFFF;
+    if (!(pci_bus() & (GrexA1200Bus | GrexA4000Bus)))
+    {
+        KPrintF("RTL8169: bridge registers: not a G-Rex\n");
+        return;
+    }
+    if (!MMUBase)
+    {
+        KPrintF("RTL8169: bridge registers: not read without mmu.library\n");
+        return;
+    }
+    props = GetPagePropertiesA(NULL, GREX_BRIDGE, notags);
+    KPrintF("RTL8169: bridge registers at $%08lx: page properties $%08lx\n", (ULONG)GREX_BRIDGE, props);
+    if ((props & MAPP_INVALID) || !(props & (MAPP_CACHEINHIBIT | MAPP_IO)))
+    {
+        KPrintF("RTL8169: bridge registers: page invalid or cacheable, not read\n");
+        return;
+    }
+    DIAG(DG_BRIDGEREG0) = *(volatile ULONG *)GREX_BRIDGE;
+    DIAG(DG_BRIDGEREG10) = *(volatile ULONG *)(GREX_BRIDGE + 0x10);
+    KPrintF("RTL8169: bridge registers: $%08lx, $%08lx\n", DIAG(DG_BRIDGEREG0), DIAG(DG_BRIDGEREG10));
 }
 
 ///
@@ -1895,8 +2092,10 @@ static void S2GetSpecialStats(struct UnitData *ud, struct IOSana2Req *req)
         DIAG(DG_RXDESCNEXT) = ud->ud_RxRing[ud->ud_RxNext].opts1;
     }
 
-    if ((ud->ud_XFlags & XF_SCAN) && ud->ud_TxCount)
-        ScanForWriteBack(ud);
+    if (ud->ud_XFlags & XF_SCAN)
+        ScanMemory(ud);
+    if (ud->ud_XFlags & XF_BRIDGEREG)
+        ReadBridgeRegs(ud);
 
     rec = (struct Sana2SpecialStatRecord *)(hdr + 1);
     for (i = 0; i < DG_COUNT && i < hdr->RecordCountMax; i++)
@@ -2156,8 +2355,9 @@ static void ReceiveFrames(struct UnitData *ud)
 {
     WORD n;
 
-    /* DMA test: the card owns no receive descriptor, so there is nothing to take */
-    if (ud->ud_XFlags & XF_RXNODESC)
+    /* DMA tests: the card owns no receive descriptor, so there is nothing to take, or one, */
+    /* whose frame XF_SCAN looks for                                                        */
+    if (ud->ud_XFlags & (XF_RXNODESC | XF_ONERX))
         return;
 
     DIAG(DG_TASKSTATE) = TS_RECEIVE;
