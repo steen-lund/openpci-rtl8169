@@ -38,6 +38,9 @@
 
 /* Picasso96API.library, only for the XF_VRAM test, see AllocVram() */
 #include <proto/Picasso96.h>
+#include <proto/intuition.h>
+#include <proto/graphics.h>
+#include <intuition/screens.h>
 
 /* Descriptor rings. Sizes must be powers of two. Every descriptor has its own buffer of    */
 /* BUF_SIZE bytes, all in one block of DMA memory from openpci (see AllocRings()).          */
@@ -84,6 +87,12 @@ _Static_assert(BUF_SIZE - GUARD_TAIL >= ETHER_MAX_FRAME + ETHER_CRC_LEN, "guard 
                                 /* instead of openpci's DMA memory (DMA test), see AllocVram()    */
 #define XF_BRIDGEREG    0x400   /* S2_GETSPECIALSTATS reads the G-Rex bridge registers at         */
                                 /* GREX_BRIDGE (from NetBSD's p5pbreg.h, meaning unknown)         */
+#define XF_CHIPMEM      0x800   /* rings and buffers in chip RAM (below 2 MB) instead (DMA test,  */
+                                /* do bridge writes to low addresses arrive?), see AllocLowMem()  */
+#define XF_MBFAST       0x1000  /* the same in fast RAM below $08000000, such as the A4000's      */
+                                /* motherboard RAM at $07xxxxxx                                   */
+#define XF_LATENCY      0x2000  /* set the PCI latency timer to 64, as Linux's pci_set_master()   */
+                                /* does; openpci leaves it at 0 on the G-Rex (DMA test)           */
 
 /* XF_SCAN looks for this in received frames: 4 bytes, repeated, as "ping -p a55a1234" sends */
 #define SCAN_PATTERN    0xA55A1234
@@ -380,6 +389,8 @@ struct UnitData
     struct pci_dev *ud_PciDev;
     struct Library *ud_P96Base;      /* XF_VRAM only, see AllocVram() */
     struct BitMap *ud_VramBitMap;    /* XF_VRAM only: the bitmap holding the DMA memory */
+    struct MemHeader *ud_DmaHeader;  /* XF_MBFAST only: the memory region it came from */
+    UBYTE ud_DmaChip;                /* XF_CHIPMEM only: allocated with AllocMem() */
 
     /* DMA memory, see AllocRings(). Logical addresses for the CPU, PCI addresses for the card */
     APTR ud_DmaMem;
@@ -1223,39 +1234,123 @@ static ULONG PciAddress(struct UnitData *ud, APTR logical, ULONG len)
 /* Each part's PCI address is looked up once here, see PciAddress().                        */
 
 /* DMA test (XF_VRAM): takes the DMA memory from graphics card memory, which is on the PCI */
-/* bus, as a P96 bitmap. It is locked only to learn its address: P96 blocks drawing on the */
-/* board while a bitmap is locked. P96 could move the bitmap out of graphics memory later  */
-/* if that ran short, so this is for testing only.                                         */
+/* bus, as a P96 bitmap. P96 keeps bitmaps in system RAM until it needs them on the board, */
+/* so the bitmap is a friend of the Workbench screen, in its pixel format, and if it still */
+/* is not on the board, it is blitted to the screen once, which makes P96 move it there.   */
+/* It is locked only to learn its address: P96 blocks drawing on the board while a bitmap  */
+/* is locked. P96 could move it out of graphics memory later if that ran short, so this is */
+/* for testing only.                                                                        */
+
+static BOOL VramAddress(struct UnitData *ud, struct RenderInfo *ri)
+{
+    struct Library *P96Base = ud->ud_P96Base;
+    ULONG onboard;
+    LONG lock;
+
+    ri->Memory = NULL;
+    ri->BytesPerRow = 0;
+    lock = p96LockBitMap(ud->ud_VramBitMap, (UBYTE *)ri, sizeof(*ri));
+    onboard = p96GetBitMapAttr(ud->ud_VramBitMap, P96BMA_ISONBOARD);
+    p96UnlockBitMap(ud->ud_VramBitMap, lock);
+    INIT_DBG3("RTL8169: VRAM test: bitmap memory at $%08lx, %ld bytes per row, on board %ld",
+              ri->Memory, (LONG)ri->BytesPerRow, onboard);
+    return onboard && ri->Memory;
+}
 
 static BOOL AllocVram(struct UnitData *ud)
 {
     USE_U(SysBase)
-    struct Library *P96Base;
+    struct Library *P96Base, *IntuitionBase, *GfxBase;
+    struct Screen *scr;
+    struct BitMap *friend;
     struct RenderInfo ri;
-    ULONG rows = (DMA_SIZE + 1023) / 1024, onboard;
-    LONG lock;
+    ULONG rows = (DMA_SIZE + 1023) / 1024, bpp, width, depth;
+    RGBFTYPE format;
+    BOOL ok = FALSE;
 
     if (!(P96Base = ud->ud_P96Base = OpenLibrary(P96NAME, 2)))
     {
         INIT_DBG("RTL8169: VRAM test: no " P96NAME);
         return FALSE;
     }
-    if (!(ud->ud_VramBitMap = p96AllocBitMap(1024, rows, 8, BMF_DISPLAYABLE, NULL, RGBFB_CLUT)))
+    if (!(IntuitionBase = OpenLibrary("intuition.library", 39)))
+        return FALSE;
+    if (!(GfxBase = OpenLibrary("graphics.library", 39)))
     {
-        INIT_DBG("RTL8169: VRAM test: no bitmap");
+        CloseLibrary(IntuitionBase);
         return FALSE;
     }
-    ri.Memory = NULL;
-    ri.BytesPerRow = 0;
-    lock = p96LockBitMap(ud->ud_VramBitMap, (UBYTE *)&ri, sizeof(ri));
-    onboard = p96GetBitMapAttr(ud->ud_VramBitMap, P96BMA_ISONBOARD);
-    p96UnlockBitMap(ud->ud_VramBitMap, lock);
-    INIT_DBG3("RTL8169: VRAM test: bitmap memory at $%08lx, %ld bytes per row, on board %ld",
-              ri.Memory, (LONG)ri.BytesPerRow, onboard);
-    if (!onboard || !ri.Memory || (ULONG)ri.BytesPerRow < 1024)
+
+    if ((scr = LockPubScreen(NULL)))
+    {
+        friend = scr->RastPort.BitMap;
+        format = p96GetBitMapAttr(friend, P96BMA_RGBFORMAT);
+        bpp = p96GetBitMapAttr(friend, P96BMA_BYTESPERPIXEL);
+        depth = p96GetBitMapAttr(friend, P96BMA_DEPTH);
+        INIT_DBG3("RTL8169: VRAM test: Workbench screen format %ld, %ld bytes per pixel, on board %ld",
+                  (LONG)format, bpp, p96GetBitMapAttr(friend, P96BMA_ISONBOARD));
+        width = 1024 / (bpp ? bpp : 1);
+        if (p96GetBitMapAttr(friend, P96BMA_ISP96) &&
+            (ud->ud_VramBitMap = p96AllocBitMap(width, rows, depth, BMF_DISPLAYABLE, friend, format)))
+        {
+            if (!(ok = VramAddress(ud, &ri)))
+            {
+                /* Drawing it on the screen makes P96 move it to the board. The screen is */
+                /* repainted over it soon enough.                                         */
+                BltBitMap(ud->ud_VramBitMap, 0, 0, friend, 0, 0, 1, 1, 0xC0, 0xFF, NULL);
+                WaitBlit();
+                ok = VramAddress(ud, &ri);
+            }
+        }
+        else
+            INIT_DBG("RTL8169: VRAM test: no P96 bitmap");
+        UnlockPubScreen(NULL, scr);
+    }
+    CloseLibrary(GfxBase);
+    CloseLibrary(IntuitionBase);
+
+    /* rows of 1024 bytes hold DMA_SIZE; longer rows only add a gap between them */
+    if (!ok || ri.BytesPerRow < 1024)
         return FALSE;
     ud->ud_DmaMem = ri.Memory;
     return TRUE;
+}
+
+/* DMA tests (XF_CHIPMEM, XF_MBFAST): DMA memory at low addresses, from exec. If the card's */
+/* writes arrive there but not in memory on the CPU board above $08000000, the bridge loses */
+/* high address bits on writes. XF_MBFAST takes the first fast RAM region exec knows below  */
+/* $08000000, with Allocate() on that region, since AllocMem() cannot be told where.        */
+
+static void AllocLowMem(struct UnitData *ud)
+{
+    struct ExecBase *SysBase = (struct ExecBase *)ud->ud_SysBase;
+    struct MemHeader *mh;
+
+    if (ud->ud_XFlags & XF_CHIPMEM)
+    {
+        if ((ud->ud_DmaMem = AllocMem(DMA_SIZE, MEMF_CHIP | MEMF_PUBLIC)))
+            ud->ud_DmaChip = TRUE;
+        INIT_DBG1("RTL8169: chip RAM test: DMA memory at $%08lx", ud->ud_DmaMem);
+        return;
+    }
+
+    Forbid();
+    for (mh = (struct MemHeader *)SysBase->MemList.lh_Head; mh->mh_Node.ln_Succ;
+         mh = (struct MemHeader *)mh->mh_Node.ln_Succ)
+    {
+        if ((mh->mh_Attributes & MEMF_FAST) && (ULONG)mh->mh_Upper <= 0x08000000 &&
+            (ud->ud_DmaMem = Allocate(mh, DMA_SIZE)))
+        {
+            ud->ud_DmaHeader = mh;
+            break;
+        }
+    }
+    Permit();
+    if (ud->ud_DmaMem)
+        INIT_DBG2("RTL8169: low fast RAM test: DMA memory at $%08lx, from region at $%08lx",
+                  ud->ud_DmaMem, ud->ud_DmaHeader->mh_Lower);
+    else
+        INIT_DBG("RTL8169: low fast RAM test: no fast RAM below $08000000 (or none free)");
 }
 
 static BOOL AllocRings(struct UnitData *ud)
@@ -1269,6 +1364,8 @@ static BOOL AllocRings(struct UnitData *ud)
     /* Cache-inhibited memory saves the cache flushes; take cacheable memory if that fails */
     if (ud->ud_XFlags & XF_VRAM)
         AllocVram(ud);
+    else if (ud->ud_XFlags & (XF_CHIPMEM | XF_MBFAST))
+        AllocLowMem(ud);
     else
     {
         ud->ud_DmaMem = AllocateDMAMemoryForBoard(ud->ud_PciDev, DMA_SIZE, MEM_PCI | MEM_NONCACHEABLE);
@@ -1347,6 +1444,22 @@ static void FreeRings(struct UnitData *ud)
         CloseLibrary(P96Base);
         ud->ud_VramBitMap = NULL;
         ud->ud_P96Base = NULL;
+        ud->ud_DmaMem = NULL;
+    }
+    else if (ud->ud_DmaChip || ud->ud_DmaHeader)
+    {
+        USE_U(SysBase)
+
+        if (ud->ud_DmaChip)
+            FreeMem(ud->ud_DmaMem, DMA_SIZE);
+        else
+        {
+            Forbid();
+            Deallocate(ud->ud_DmaHeader, ud->ud_DmaMem, DMA_SIZE);
+            Permit();
+        }
+        ud->ud_DmaChip = FALSE;
+        ud->ud_DmaHeader = NULL;
         ud->ud_DmaMem = NULL;
     }
     else if (ud->ud_DmaMem)
@@ -1770,6 +1883,13 @@ static struct UnitData *InitializeUnit(struct DevData *dd, LONG unit)
                   (LONG)pci_read_config_byte(PCI_LATENCY_TIMER, ud->ud_PciDev));
 
         /* The card fetches descriptors and frames itself */
+        if (ud->ud_XFlags & XF_LATENCY)
+        {
+            pci_write_config_byte(PCI_LATENCY_TIMER, 64, ud->ud_PciDev);
+            INIT_DBG1("RTL8169: latency timer set to %ld",
+                      (LONG)pci_read_config_byte(PCI_LATENCY_TIMER, ud->ud_PciDev));
+        }
+
         if (!pci_set_master(ud->ud_PciDev))
             INIT_DBG("RTL8169: could not enable bus mastering");
         else if (AllocRings(ud))

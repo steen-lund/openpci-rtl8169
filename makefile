@@ -17,6 +17,7 @@ STRIP = $(TOOLPREFIX)strip
 TARGET  = openpci-rtl8169.device
 CLIENT_TARGET = client
 STAT_TARGET = s2stat
+PCISTAT_TARGET = pcistat
 ADF_TARGET = openpci-rtl8169.adf
 LHA_TARGET = openpci-rtl8169.lha
 ADF_VOLUME = OpenPCI
@@ -73,18 +74,20 @@ OBJS = $(addprefix $(AMIGA_OBJ)/rtl8169/,$(SRCS:%=%.o))
 
 CLIENT_OBJS = $(AMIGA_OBJ)/Tools/client.o
 STAT_OBJS   = $(AMIGA_OBJ)/Tools/s2stat.o
-DEPS = $(OBJS:.o=.d) $(CLIENT_OBJS:.o=.d) $(STAT_OBJS:.o=.d)
+PCISTAT_OBJS = $(AMIGA_OBJ)/Tools/pcistat.o
+DEPS = $(OBJS:.o=.d) $(CLIENT_OBJS:.o=.d) $(STAT_OBJS:.o=.d) $(PCISTAT_OBJS:.o=.d)
 
 # Host-side test server, built with the host compiler
 HOST_CC     = cc
 HOST_CFLAGS = -Wall -Wextra -Werror -O2
 SERVER_OBJS = $(HOST_OBJ)/Tools/server.o
 
-.PHONY: all driver client s2stat server adf lha dist bump clean distclean
-all: $(AMIGA_BIN)/$(TARGET) $(AMIGA_BIN)/$(CLIENT_TARGET) $(AMIGA_BIN)/$(STAT_TARGET)
+.PHONY: all driver client s2stat pcistat server adf lha dist bump clean distclean
+all: $(AMIGA_BIN)/$(TARGET) $(AMIGA_BIN)/$(CLIENT_TARGET) $(AMIGA_BIN)/$(STAT_TARGET) $(AMIGA_BIN)/$(PCISTAT_TARGET)
 driver: $(AMIGA_BIN)/$(TARGET)
 client: $(AMIGA_BIN)/$(CLIENT_TARGET)
 s2stat: $(AMIGA_BIN)/$(STAT_TARGET)
+pcistat: $(AMIGA_BIN)/$(PCISTAT_TARGET)
 server: $(HOST_BIN)/server
 adf: $(DIST)/$(ADF_TARGET)
 lha: $(DIST)/$(LHA_TARGET)
@@ -126,6 +129,10 @@ $(AMIGA_BIN)/$(STAT_TARGET): $(STAT_OBJS) $(CONFIG_STAMP) $(THIS_MAKEFILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(TOOL_CFLAGS) $(TOOL_LDFLAGS) -o $@ $(STAT_OBJS) -lm -ldebug
 
+$(AMIGA_BIN)/$(PCISTAT_TARGET): $(PCISTAT_OBJS) $(CONFIG_STAMP) $(THIS_MAKEFILE)
+	@mkdir -p $(dir $@)
+	$(CC) $(TOOL_CFLAGS) $(TOOL_LDFLAGS) -o $@ $(PCISTAT_OBJS) -ldebug
+
 # Distribution layout, shared by the floppy image and the LhA archive: the installer, guide,
 # readme and license at the root, the driver in Devs/Networks and the tools in C, like the
 # system directories. It is staged in obj/dist/$(DIST_NAME) and both archives are made from
@@ -136,14 +143,14 @@ INSTALL_FILES = src/rtl8169/Install src/rtl8169/Install.info
 DOC_FILES   = src/dist/$(DIST_NAME).guide src/dist/$(DIST_NAME).guide.info
 # Aminet readme: same base name as the archive
 README      = src/dist/$(DIST_NAME).readme
-DIST_INPUTS = $(AMIGA_BIN)/$(TARGET) $(AMIGA_BIN)/$(CLIENT_TARGET) $(AMIGA_BIN)/$(STAT_TARGET) \
+DIST_INPUTS = $(AMIGA_BIN)/$(TARGET) $(AMIGA_BIN)/$(CLIENT_TARGET) $(AMIGA_BIN)/$(STAT_TARGET) $(AMIGA_BIN)/$(PCISTAT_TARGET) \
               $(INSTALL_FILES) $(DOC_FILES) $(README) LICENSE
 
 $(STAGE): $(DIST_INPUTS) $(THIS_MAKEFILE)
 	rm -rf $@
 	mkdir -p $@/C $@/Devs/Networks
 	cp $(AMIGA_BIN)/$(TARGET) $@/Devs/Networks/
-	cp $(AMIGA_BIN)/$(CLIENT_TARGET) $(AMIGA_BIN)/$(STAT_TARGET) $@/C/
+	cp $(AMIGA_BIN)/$(CLIENT_TARGET) $(AMIGA_BIN)/$(STAT_TARGET) $(AMIGA_BIN)/$(PCISTAT_TARGET) $@/C/
 	cp $(INSTALL_FILES) $(DOC_FILES) $(README) $@/
 	cp LICENSE $@/LICENSE.txt
 

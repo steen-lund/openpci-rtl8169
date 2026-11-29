@@ -17,6 +17,7 @@
      @{" The driver      " link Driver}  cards, units and settings
      @{" client          " link Client}  end-to-end network test and benchmark
      @{" s2stat          " link S2stat}  the driver's diagnostic counters
+     @{" pcistat         " link Pcistat}  PCI command and status of all cards
      @{" License         " link License}  copyright, license and source code
 
 @endnode
@@ -253,9 +254,11 @@
   card write when s2stat runs (output on the serial port), 128 flush
   the CPU caches around DMA memory even if it is cache-inhibited, 256
   one receive buffer only, 512 rings and buffers in graphics card
-  memory, 1024 read the G-Rex bridge registers when s2stat runs. Add
+  memory, 1024 read the G-Rex bridge registers when s2stat runs, 2048
+  rings and buffers in chip RAM, 4096 in fast RAM below $08000000, 8192
+  PCI latency timer 64 instead of 0. Add
   them up to combine them. Leave it unset in normal use. See
-  @{"DMA tests" link DmaTests} for 64, 256, 512 and 1024.
+  @{"DMA tests" link DmaTests} for 64 and 256 onwards.
 
   DMA tests
 
@@ -303,10 +306,38 @@
   lost. With 528 receive is off: TxDone should count. This is a test
   only: the memory comes from a P96 bitmap that P96 might move.
 
+  Memory at low addresses (flags 2064 = 2048 + 16, 4112 = 4096 + 16)
+
+  The rings and buffers are put in chip RAM (2048), or in fast RAM
+  below $08000000 such as the A4000's motherboard RAM (4096), instead of
+  memory on the CPU board. With receive off (16) only the transmit
+  write-back is written: if TxDone counts here but not otherwise, the
+  bridge loses high address bits when the card writes. The serial
+  output shows where the memory is.
+
   Bridge registers (flag 1024)
 
   s2stat reads two registers of the G-Rex bridge, if mmu.library shows
   them mapped cache-inhibited.
+
+@endnode
+
+@node Pcistat "pcistat"
+
+  pcistat - PCI command and status of all cards
+
+  Usage:   pcistat [CLEAR] [DUMP] [SER]
+
+      CLEAR  clear the error bits of every card afterwards
+      DUMP   also print the first 64 bytes of configuration space
+      SER    print to the serial port as well as to the Shell
+
+  pcistat lists every PCI card openpci knows with its command register
+  (what is switched on, such as bus master and parity checking) and its
+  status register, which records errors on the PCI bus: parity errors
+  and transfers that were aborted. Those stay set until cleared, so to
+  see whether something causes them, run "pcistat CLEAR", do it, then
+  run pcistat again. pcistat does not need the driver.
 
 @endnode
 
