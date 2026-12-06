@@ -241,7 +241,8 @@
 
   Read from the card when s2stat runs, for diagnosing the driver: the
   PCI command and status words, the card's command, interrupt and
-  configuration registers, the ring addresses the card was given, and
+  configuration registers (also Config0 to Config5, which show the PCI
+  bus the card detected), the ring addresses the card was given, and
   the first word of the oldest transmit descriptor in use and of the
   next receive descriptor. XFlags shows the experiment flags, set with
 

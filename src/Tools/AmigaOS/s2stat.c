@@ -85,8 +85,8 @@ static const char *const group_txerr[] = {
     "TxErrors", NULL };
 static const char *const group_regs[] = {
     "XFlags", "PciCmdStatus", "ChipCmd", "IntrStatus", "IntrMask", "TxConfig", "RxConfig",
-    "CPlusCmd", "TxDescAddr", "RxDescAddr", "TxDescTail", "TxTailOpts2", "TxTailAddr",
-    "TxTailAddrHi", "RxDescNext", NULL };
+    "CPlusCmd", "TxDescAddr", "RxDescAddr", "DescAddrHi", "Config0to3", "Config4to5",
+    "TxDescTail", "TxTailOpts2", "TxTailAddr", "TxTailAddrHi", "RxDescNext", NULL };
 
 /* Groups that only a driver built with an option fills in; the record named in 'present'
  * is non-zero when it was. */

@@ -241,6 +241,9 @@ enum
     DG_REGCPLUSCMD,   /* CPLUSCMD */
     DG_REGTXDESC,     /* TXDESC_LO: transmit ring address the card has */
     DG_REGRXDESC,     /* RXDESC_LO: receive ring address the card has */
+    DG_REGDESCHI,     /* TXDESC_HI | RXDESC_HI: must be 0, else the card uses 64-bit addresses */
+    DG_REGCONFIG03,   /* CONFIG0 << 24 | CONFIG1 << 16 | CONFIG2 << 8 | CONFIG3 */
+    DG_REGCONFIG45,   /* CONFIG4 << 8 | CONFIG5 */
     DG_TXDESCTAIL,    /* opts1 of the oldest transmit descriptor in use, as stored in memory */
     DG_TXTAILOPTS2,   /* ... its opts2 */
     DG_TXTAILADDR,    /* ... its addr_lo */
@@ -303,6 +306,9 @@ static const char *const DiagNames[DG_COUNT] =
     [DG_REGCPLUSCMD] = "CPlusCmd",
     [DG_REGTXDESC] = "TxDescAddr",
     [DG_REGRXDESC] = "RxDescAddr",
+    [DG_REGDESCHI] = "DescAddrHi",
+    [DG_REGCONFIG03] = "Config0to3",
+    [DG_REGCONFIG45] = "Config4to5",
     [DG_TXDESCTAIL] = "TxDescTail",
     [DG_TXTAILOPTS2] = "TxTailOpts2",
     [DG_TXTAILADDR] = "TxTailAddr",
@@ -1933,6 +1939,10 @@ static void S2GetSpecialStats(struct UnitData *ud, struct IOSana2Req *req)
         DIAG(DG_REGCPLUSCMD) = R16(RTL_CPLUSCMD);
         DIAG(DG_REGTXDESC) = R32(RTL_TXDESC_LO);
         DIAG(DG_REGRXDESC) = R32(RTL_RXDESC_LO);
+        DIAG(DG_REGDESCHI) = R32(RTL_TXDESC_HI) | R32(RTL_RXDESC_HI);
+        DIAG(DG_REGCONFIG03) = ((ULONG)R8(RTL_CONFIG0) << 24) | ((ULONG)R8(RTL_CONFIG1) << 16) |
+                               ((ULONG)R8(RTL_CONFIG2) << 8) | R8(RTL_CONFIG3);
+        DIAG(DG_REGCONFIG45) = ((ULONG)R8(RTL_CONFIG4) << 8) | R8(RTL_CONFIG5);
         DmaSync(ud, ud->ud_RxRing, (RX_RING + TX_RING) * sizeof(struct RtlDesc));
         DIAG(DG_TXDESCTAIL) = ud->ud_TxRing[ud->ud_TxTail].opts1;
         DIAG(DG_TXTAILOPTS2) = ud->ud_TxRing[ud->ud_TxTail].opts2;
