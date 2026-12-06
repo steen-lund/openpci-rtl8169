@@ -87,8 +87,6 @@ static const char *const group_regs[] = {
     "XFlags", "PciCmdStatus", "ChipCmd", "IntrStatus", "IntrMask", "TxConfig", "RxConfig",
     "CPlusCmd", "TxDescAddr", "RxDescAddr", "TxDescTail", "TxTailOpts2", "TxTailAddr",
     "TxTailAddrHi", "RxDescNext", NULL };
-static const char *const group_dmatest[] = {
-    "PatternRuns", "PatternAddr", "WriteBacks", "BridgeReg0", "BridgeReg10", NULL };
 
 /* Groups that only a driver built with an option fills in; the record named in 'present'
  * is non-zero when it was. */
@@ -107,7 +105,6 @@ static const struct
     { "Transmit",                 group_tx,       NULL, NULL },
     { "Transmit errors",          group_txerr,    NULL, NULL },
     { "Card registers",           group_regs,     NULL, NULL },
-    { "DMA tests",                group_dmatest,  NULL, NULL },
 };
 
 /* Index of a named record, -1 if the driver does not supply it */

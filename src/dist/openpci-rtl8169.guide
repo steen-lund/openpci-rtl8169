@@ -250,26 +250,11 @@
   and read when the network starts: 1 no PCI read multiple commands,
   2 short PCI bursts, 4 descriptors in big-endian byte order, 8 no
   restart of the link negotiation, 16 transmit only (receive off), 32
-  receive on but without receive buffers, 64 search memory for a lost
-  card write when s2stat runs (output on the serial port), 128 flush
-  the CPU caches around DMA memory even if it is cache-inhibited, 256
-  one receive buffer only, 512 rings and buffers in graphics card
-  memory, 1024 read the G-Rex bridge registers when s2stat runs, 2048
-  rings and buffers in chip RAM, 4096 in fast RAM below $08000000, 8192
-  PCI latency timer 64 instead of 0. Add
-  them up to combine them. Leave it unset in normal use. See
-  @{"DMA tests" link DmaTests} for 64 and 256 onwards.
-
-  DMA tests
-
-  Filled in when the flags 64 or 1024 are set, see
-  @{"DMA tests" link DmaTests}.
-
-    PatternRuns   places in memory holding the test pattern
-    PatternAddr   the address of the first
-    WriteBacks    places holding the transmit write-back
-    BridgeReg0    the G-Rex bridge register at $FFFE0000
-    BridgeReg10   the one at $FFFE0010 ($FFFFFFFF: not read)
+  receive on but without receive buffers, 128 flush the CPU caches
+  around DMA memory even if it is cache-inhibited, 512 rings and
+  buffers in graphics card memory. Add them up to combine them. Leave
+  it unset in normal use. See @{"DMA tests" link DmaTests} for 16, 32
+  and 512.
 
 @endnode
 
@@ -277,26 +262,21 @@
 
   DMA tests
 
-  For finding out where the card's writes to memory go on a bridge
-  where receiving does not work. They print on the serial port, so run
-  s2stat with SER and capture the serial output. Set the flags, then
-  restart the network.
+  For bridges where receiving does not work: they show whether the
+  card's DMA reads and writes reach memory. Set the flags, then
+  restart the network, and look at the s2stat counters.
 
-  Where does a received frame go? (flags 320 = 256 + 64)
+  Transmit only (flag 16)
 
-  The card gets one receive buffer and accepts only frames sent to its
-  own address, so it writes exactly one frame. Give the Amiga a fixed
-  IP address in the interface file (no DHCP), and on another computer
-  in the same network enter the card's address for it and send one
-  ping with a pattern, for example on a Mac:
+  The card only reads memory: descriptors and frames to send. If
+  frames arrive on the network (check with tcpdump on another
+  computer), its reads work. TxDone counts only if its writes work
+  too: after sending, the card writes each descriptor back.
 
-      sudo arp -s 192.168.1.250 00:11:22:33:44:55
-      ping -c 1 -s 1000 -p a55a1234 192.168.1.250
+  Receive without buffers (flag 32)
 
-  using the Amiga's IP address and the card's station address. Then
-  run "s2stat SER". It searches all memory for the pattern and prints
-  each place it is found, and how far that is from receive buffer 0,
-  where the frame belongs.
+  Receive is on, but the card is given no receive buffers, so it
+  writes no frames.
 
   Graphics card memory (flags 512, or 528 = 512 + 16)
 
@@ -305,20 +285,6 @@
   there, the card's writes work and only those to Amiga memory are
   lost. With 528 receive is off: TxDone should count. This is a test
   only: the memory comes from a P96 bitmap that P96 might move.
-
-  Memory at low addresses (flags 2064 = 2048 + 16, 4112 = 4096 + 16)
-
-  The rings and buffers are put in chip RAM (2048), or in fast RAM
-  below $08000000 such as the A4000's motherboard RAM (4096), instead of
-  memory on the CPU board. With receive off (16) only the transmit
-  write-back is written: if TxDone counts here but not otherwise, the
-  bridge loses high address bits when the card writes. The serial
-  output shows where the memory is.
-
-  Bridge registers (flag 1024)
-
-  s2stat reads two registers of the G-Rex bridge, if mmu.library shows
-  them mapped cache-inhibited.
 
 @endnode
 
