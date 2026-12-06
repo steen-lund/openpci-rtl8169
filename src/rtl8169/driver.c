@@ -76,6 +76,8 @@ _Static_assert(BUF_SIZE - GUARD_TAIL >= ETHER_MAX_FRAME + ETHER_CRC_LEN, "guard 
 #define XF_TXONLY       0x10    /* receive off: the card only reads host memory (DMA test) */
 #define XF_RXNODESC     0x20    /* receive on, but no receive descriptor given to the card, so */
                                 /* it writes no frames to host memory (DMA test)                */
+#define XF_PARITY       0x40    /* parity error response on: the card reports parity errors     */
+                                /* and heeds PERR# from the targets of its writes (DMA test)     */
 #define XF_FORCESYNC    0x80    /* flush the data cache around DMA memory even if mmu.library    */
                                 /* reports it cache-inhibited                                     */
 #define XF_VRAM         0x200   /* rings and buffers in graphics card memory, from a P96 bitmap,  */
@@ -1652,6 +1654,14 @@ static BOOL GoOnline(struct UnitData *ud)
 
         DBG1("RTL8169: PCI status before going online $%04lx", pcistatus);
         pci_write_config_word(PCI_STATUS, pcistatus & PCI_STATUS_ERRBITS, ud->ud_PciDev);
+
+        /* DMA test: with parity error response on, PCI status bit 8 (master data parity */
+        /* error) records a target asserting PERR# on the card's writes, or bad parity in */
+        /* the data of the card's reads                                                   */
+        if (ud->ud_XFlags & XF_PARITY)
+            pci_write_config_word(PCI_COMMAND,
+                                  pci_read_config_word(PCI_COMMAND, ud->ud_PciDev) | 0x0040,
+                                  ud->ud_PciDev);
     }
 
     ChipReset(ud);
@@ -1707,6 +1717,11 @@ static BOOL GoOnline(struct UnitData *ud)
     /* DMA test without receive descriptors: "no descriptor" would be raised for every frame */
     ud->ud_IntMask = (ud->ud_XFlags & XF_RXNODESC) ?
                      INTMASK & ~(INT_RXDESCUNAVAIL | INT_RXOK | INT_RXERR | INT_RXFIFOOVER) : INTMASK;
+    /* With parity error response on (XF_PARITY), the card raises SYSErr for the bad parity */
+    /* the G-Rex drives on register writes, and every acknowledgement is such a write: an   */
+    /* interrupt storm (seen 6.12.2026). The bit is still recorded in IntSeen.               */
+    if (ud->ud_XFlags & XF_PARITY)
+        ud->ud_IntMask &= ~INT_SYSERR;
     ud->ud_IntMasked = FALSE;
     W16(RTL_INTRMASK, ud->ud_IntMask);
     RegSync(ud);

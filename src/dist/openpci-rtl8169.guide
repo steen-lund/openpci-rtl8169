@@ -252,11 +252,11 @@
   and read when the network starts: 1 no PCI read multiple commands,
   2 short PCI bursts, 4 descriptors in big-endian byte order, 8 no
   restart of the link negotiation, 16 transmit only (receive off), 32
-  receive on but without receive buffers, 128 flush the CPU caches
-  around DMA memory even if it is cache-inhibited, 512 rings and
-  buffers in graphics card memory. Add them up to combine them. Leave
-  it unset in normal use. See @{"DMA tests" link DmaTests} for 16, 32
-  and 512.
+  receive on but without receive buffers, 64 report PCI parity
+  errors, 128 flush the CPU caches around DMA memory even if it is
+  cache-inhibited, 512 rings and buffers in graphics card memory. Add
+  them up to combine them. Leave it unset in normal use. See
+  @{"DMA tests" link DmaTests} for 16, 32, 64 and 512.
 
 @endnode
 
@@ -279,6 +279,15 @@
 
   Receive is on, but the card is given no receive buffers, so it
   writes no frames.
+
+  Parity errors (flags 64, or 80 = 64 + 16)
+
+  The card's parity error response is switched on. If the PCI status
+  in s2stat (PciCmdStatus, upper half) then has bit 8 set ($01xx),
+  either a bridge rejected one of the card's writes for bad parity or
+  data the card read had bad parity. On the G-Rex the card then also
+  raises a system error for every register write, so with this flag
+  SysErrors does not count; IntSeen shows it as $8000.
 
   Graphics card memory (flags 512, or 528 = 512 + 16)
 
