@@ -18,6 +18,7 @@
      @{" client          " link Client}  end-to-end network test and benchmark
      @{" s2stat          " link S2stat}  the driver's diagnostic counters
      @{" pcistat         " link Pcistat}  PCI command and status of all cards
+     @{" rtleeprom       " link Rtleeprom}  print, save, change the EEPROM
      @{" License         " link License}  copyright, license and source code
 
 @endnode
@@ -305,6 +306,37 @@
   and transfers that were aborted. Those stay set until cleared, so to
   see whether something causes them, run "pcistat CLEAR", do it, then
   run pcistat again. pcistat does not need the driver.
+
+@endnode
+
+@node Rtleeprom "rtleeprom"
+
+  rtleeprom - print, save and change the card's EEPROM
+
+  Usage:   rtleeprom [UNIT <n>] [TO <file>]
+                     [WORD <n> OLD <value> NEW <value>]
+                     [RESTORE <file>] [SER]
+
+      UNIT     the card, numbered as the driver's units, default 0
+      TO       save the contents to a file, as a backup; with WORD or
+               RESTORE, as they were before the change
+      WORD     change one word, only if it holds OLD now, to NEW
+      RESTORE  write a file saved with TO back to the EEPROM
+      SER      print to the serial port as well as to the Shell
+
+  The card loads its configuration and station address from a small
+  EEPROM when it is reset. rtleeprom prints its contents and shows where
+  the live configuration registers (Config0 to Config5) and the station
+  address are stored in it. Without WORD or RESTORE it only reads.
+
+  Changing the EEPROM changes the card for good, until changed back.
+  Always save a backup first. Values can be given as 0xA001, $A001 or
+  decimal; 0x is safest, as the Shell may take $ for a variable. Each
+  word written is read back to check it. The card loads the new
+  contents only when the computer is switched off and on again.
+
+  Stop the network first (for Roadshow: NetShutdown, then Avail FLUSH):
+  rtleeprom refuses to run while the driver uses the card.
 
 @endnode
 

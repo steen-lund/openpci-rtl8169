@@ -17,7 +17,7 @@ Cross-compiled with the m68k-amigaos GCC toolchain at `/opt/amiga` (the makefile
 ```bash
 make                 # driver + Amiga tools (debug build: -O0 -g -DPDEBUG) -> bin/AmigaOS/
 make driver          # bin/AmigaOS/openpci-rtl8169.device (+ unstripped .debug)
-make client s2stat pcistat  # the Amiga-side tools
+make client s2stat pcistat rtleeprom  # the Amiga-side tools
 make RELEASE=1       # -O2, no debug output
 make adf / lha / dist  # dist/openpci-rtl8169.adf / .lha / both
 make server          # bin/macOS/server: host-side test server (host cc)
@@ -39,6 +39,7 @@ Nothing runs on the host except the server; there are no automated tests. The us
 
 - `s2stat [UNIT <n>] [SER]` prints the counters (`SER` also sends them to the serial port with `KPutStr()`, so s2stat links `-ldebug`) (`S2_GETSPECIALSTATS`, answered in the caller's context, so it works while the unit task hangs). It opens with the private `OPENF_MONITOR` flag (query-only, allowed beside Roadshow's exclusive open); the value is duplicated in `s2stat.c` and `driver.c`. A new counter needs an entry in the `DG_*` enum and `DiagNames` in `driver.c` and in a group list in `s2stat.c` (otherwise it prints under "Other"), and a line in the guide. The task state names in `s2stat.c` must match the `TS_*` values.
 - `pcistat [CLEAR] [DUMP] [SER]` (openpci directly, no driver) prints every PCI device's command and status registers decoded; openpci's `lspci` shows no configuration space. `CLEAR` resets the write-1-to-clear error bits afterwards.
+- `rtleeprom [UNIT <n>] [TO <file>] [WORD <n> OLD <v> NEW <v>] [RESTORE <file>] [SER]` reads the card's 93C46/93C56 EEPROM by bit-banging `CFG9346` in programming mode, and with WORD (only if the word holds OLD; never word 0) or RESTORE (from a TO backup) writes it (EWEN, WRITE, ready poll, EWDS, read back to verify). It shows the byte offsets holding the live Config0-5 and station address; refuses while the driver owns the card (`PRM_BoardOwner`). Written to find where Config3's fast back-to-back bit (bit 0, read-only in the register, `$A1` on the maintainer's DGE-528T) comes from (6.12.2026): on that card it is byte `$0D`, the high byte of word 6 (`$A101`); the station address is at `$0E`, Config1 at `$15`, Config4 at `$19`; 93C46, no checksum known.
 - The client and server implement one fixed protocol and must change together: handshake, 14 length-prefixed pattern packets each way, a 22-byte byte-order struct each way, then a UDP echo of exact frame sizes (60 and 1506–1514 bytes of frame). The UDP phase is what checks frame-size handling; TCP hides lost sizes.
 - `ping -s <n>` sends a frame of n + 42 bytes: a quick deterministic frame-size sweep.
 
